@@ -2139,6 +2139,638 @@ export default function App() {
       {/* GŁÓWNA ZAWARTOŚĆ */}
       <main className="max-w-7xl mx-auto px-3 sm:px-6 pt-5 space-y-6">
         {/* ====================================================================
+            ZAKŁADKA 1: FINANSE I MAGAZYN (Z ROZBICIEM NA MIESIĄCE I LATA)
+           ==================================================================== */}
+        {activeTab === 'inventory' && (
+          <div className="space-y-5">
+            {/* Pasek wyboru okresu (Rok / Miesiąc) i przełącznik widoku */}
+            <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="flex items-center gap-1.5 text-xs font-bold text-slate-300 mr-1">
+                  <Icon name="calendar" className="w-4 h-4 text-amber-400" />
+                  <span>Okres:</span>
+                </div>
+
+                <select
+                  value={selectedYear}
+                  onChange={(e) => setSelectedYear(e.target.value)}
+                  className="bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs font-semibold text-white focus:outline-none focus:border-amber-500"
+                >
+                  <option value="ALL">Wszystkie lata</option>
+                  {availableYears.map((y) => (
+                    <option key={y} value={y}>
+                      Rok {y}
+                    </option>
+                  ))}
+                </select>
+
+                <select
+                  value={selectedMonth}
+                  onChange={(e) => setSelectedMonth(e.target.value)}
+                  className="bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs font-semibold text-white focus:outline-none focus:border-amber-500"
+                >
+                  <option value="ALL">Wszystkie miesiące</option>
+                  {MONTH_NAMES_PL.map((mName, idx) => {
+                    const mCode = String(idx + 1).padStart(2, '0');
+                    return (
+                      <option key={mCode} value={mCode}>
+                        {mName}
+                      </option>
+                    );
+                  })}
+                </select>
+
+                {(selectedYear !== 'ALL' || selectedMonth !== 'ALL') && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedYear('ALL');
+                      setSelectedMonth('ALL');
+                    }}
+                    className="px-2.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs text-slate-300"
+                  >
+                    Wyczyść filtr
+                  </button>
+                )}
+              </div>
+
+              <div className="flex bg-slate-950 p-1 rounded-xl border border-slate-800 w-fit">
+                <button
+                  type="button"
+                  onClick={() => setInventorySubView('list')}
+                  className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition ${
+                    inventorySubView === 'list'
+                      ? 'bg-amber-500 text-slate-950'
+                      : 'text-slate-300 hover:text-white'
+                  }`}
+                >
+                  Lista sprzętu ({filteredItems.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setInventorySubView('breakdown')}
+                  className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition ${
+                    inventorySubView === 'breakdown'
+                      ? 'bg-amber-500 text-slate-950'
+                      : 'text-slate-300 hover:text-white'
+                  }`}
+                >
+                  Rozbicie: Miesiące / Lata
+                </button>
+              </div>
+            </div>
+
+            {/* Karty podsumowania finansowego dla wybranego okresu */}
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+              <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4">
+                <div className="text-[11px] uppercase tracking-wider text-slate-400">
+                  Zysk ze sprzętu (sprzedane)
+                </div>
+                <div
+                  className={`text-lg sm:text-2xl font-extrabold mt-1 ${
+                    periodStats.realizedProfit >= 0
+                      ? 'text-emerald-400'
+                      : 'text-rose-400'
+                  }`}
+                >
+                  {periodStats.realizedProfit >= 0 ? '+' : ''}
+                  {periodStats.realizedProfit.toLocaleString('pl-PL')} zł
+                </div>
+                <div className="text-[11px] text-slate-400 mt-1">
+                  Sprzedanych: {periodStats.soldCount} szt. • Obrót:{' '}
+                  {periodStats.totalSell.toLocaleString('pl-PL')} zł
+                </div>
+              </div>
+
+              <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4">
+                <div className="text-[11px] uppercase tracking-wider text-slate-400">
+                  Wartość na stanie (włożone)
+                </div>
+                <div className="text-lg sm:text-2xl font-extrabold text-amber-400 mt-1">
+                  {periodStats.stockValue.toLocaleString('pl-PL')} zł
+                </div>
+                <div className="text-[11px] text-slate-400 mt-1">
+                  W magazynie: {periodStats.stockCount} szt.
+                </div>
+              </div>
+
+              <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4">
+                <div className="text-[11px] uppercase tracking-wider text-slate-400">
+                  Koszty dodatkowe
+                </div>
+                <div className="text-lg sm:text-2xl font-extrabold text-sky-400 mt-1">
+                  {periodStats.totalExtraCosts.toLocaleString('pl-PL')} zł
+                </div>
+                <div className="text-[11px] text-slate-400 mt-1">
+                  Napr: {periodStats.totalRepair} • Trans:{' '}
+                  {periodStats.totalTransport} • Ogł: {periodStats.totalAd} zł
+                </div>
+              </div>
+
+              <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4">
+                <div className="text-[11px] uppercase tracking-wider text-slate-400">
+                  Zysk łączny (z FB / Inne)
+                </div>
+                <div className="text-lg sm:text-2xl font-extrabold text-purple-400 mt-1">
+                  +
+                  {(
+                    periodStats.realizedProfit + periodStats.otherProfit
+                  ).toLocaleString('pl-PL')}{' '}
+                  zł
+                </div>
+                <div className="text-[11px] text-slate-400 mt-1">
+                  W tym inne przychody: +{periodStats.otherProfit.toLocaleString('pl-PL')} zł
+                </div>
+              </div>
+            </div>
+
+            {inventorySubView === 'list' ? (
+              <>
+                {/* Formularz dodawania nowego sprzętu */}
+                <form
+                  onSubmit={handleAddItem}
+                  className="bg-slate-900 border border-slate-800 rounded-2xl p-4 space-y-3"
+                >
+                  <div className="text-sm font-bold text-white flex items-center gap-2">
+                    <Icon name="plus" className="w-4 h-4 text-amber-400" />
+                    Dodaj nowy sprzęt (kolumny, wzmacniacz, inne)
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
+                    <input
+                      type="text"
+                      placeholder="Nazwa (np. Technics SB-7000)"
+                      value={newItem.name}
+                      onChange={(e) =>
+                        setNewItem({ ...newItem, name: e.target.value })
+                      }
+                      className="lg:col-span-2 bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs sm:text-sm text-white focus:outline-none focus:border-amber-500"
+                    />
+
+                    <select
+                      value={newItem.category}
+                      onChange={(e) =>
+                        setNewItem({ ...newItem, category: e.target.value })
+                      }
+                      className="bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs sm:text-sm text-white focus:outline-none focus:border-amber-500"
+                    >
+                      <option value="Kolumny">Kolumny</option>
+                      <option value="Wzmacniacze">Wzmacniacze</option>
+                      <option value="Amplitunery">Amplitunery</option>
+                      <option value="Gramofony">Gramofony</option>
+                      <option value="CD / Magnetofony">CD / Magnetofony</option>
+                      <option value="Inne">Inne</option>
+                    </select>
+
+                    <input
+                      type="date"
+                      value={newItem.date}
+                      onChange={(e) =>
+                        setNewItem({ ...newItem, date: e.target.value })
+                      }
+                      className="bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs sm:text-sm text-white focus:outline-none focus:border-amber-500"
+                    />
+
+                    <input
+                      type="text"
+                      placeholder="Notatki (np. skąd kupione)"
+                      value={newItem.notes}
+                      onChange={(e) =>
+                        setNewItem({ ...newItem, notes: e.target.value })
+                      }
+                      className="bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs sm:text-sm text-white focus:outline-none focus:border-amber-500"
+                    />
+                  </div>
+
+                  <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
+                    <input
+                      type="number"
+                      min="0"
+                      step="any"
+                      placeholder="Kupno (zł)"
+                      value={newItem.buyPrice}
+                      onChange={(e) =>
+                        setNewItem({ ...newItem, buyPrice: e.target.value })
+                      }
+                      className="bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs sm:text-sm text-white focus:outline-none focus:border-amber-500"
+                    />
+                    <input
+                      type="number"
+                      min="0"
+                      step="any"
+                      placeholder="Naprawa (zł)"
+                      value={newItem.repairCost}
+                      onChange={(e) =>
+                        setNewItem({ ...newItem, repairCost: e.target.value })
+                      }
+                      className="bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs sm:text-sm text-white focus:outline-none focus:border-amber-500"
+                    />
+                    <input
+                      type="number"
+                      min="0"
+                      step="any"
+                      placeholder="Transport (zł)"
+                      value={newItem.transportCost}
+                      onChange={(e) =>
+                        setNewItem({
+                          ...newItem,
+                          transportCost: e.target.value,
+                        })
+                      }
+                      className="bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs sm:text-sm text-white focus:outline-none focus:border-amber-500"
+                    />
+                    <input
+                      type="number"
+                      min="0"
+                      step="any"
+                      placeholder="Ogłoszenie (zł)"
+                      value={newItem.adCost}
+                      onChange={(e) =>
+                        setNewItem({ ...newItem, adCost: e.target.value })
+                      }
+                      className="bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs sm:text-sm text-white focus:outline-none focus:border-amber-500"
+                    />
+                    <input
+                      type="number"
+                      min="0"
+                      step="any"
+                      placeholder="Sprzedaż (puste=stan)"
+                      value={newItem.sellPrice}
+                      onChange={(e) =>
+                        setNewItem({ ...newItem, sellPrice: e.target.value })
+                      }
+                      className="bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs sm:text-sm text-white focus:outline-none focus:border-emerald-500"
+                    />
+                    <button
+                      type="submit"
+                      className="py-2 px-4 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs sm:text-sm transition"
+                    >
+                      Dodaj sprzęt
+                    </button>
+                  </div>
+                </form>
+
+                {/* Wyszukiwarka i filtry listy */}
+                <div className="flex flex-col sm:flex-row gap-2.5">
+                  <div className="relative flex-1">
+                    <Icon
+                      name="search"
+                      className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2"
+                    />
+                    <input
+                      type="text"
+                      placeholder="Szukaj po nazwie lub notatce..."
+                      value={searchQuery}
+                      onChange={(e) => setSearchQuery(e.target.value)}
+                      className="w-full bg-slate-900 border border-slate-800 rounded-xl pl-9 pr-3 py-2 text-xs sm:text-sm text-white focus:outline-none focus:border-amber-500"
+                    />
+                  </div>
+
+                  <select
+                    value={categoryFilter}
+                    onChange={(e) => setCategoryFilter(e.target.value)}
+                    className="bg-slate-900 border border-slate-800 rounded-xl px-3 py-2 text-xs sm:text-sm text-white focus:outline-none focus:border-amber-500"
+                  >
+                    <option value="Wszystkie">Wszystkie kategorie</option>
+                    <option value="Kolumny">Kolumny</option>
+                    <option value="Wzmacniacze">Wzmacniacze</option>
+                    <option value="Amplitunery">Amplitunery</option>
+                    <option value="Gramofony">Gramofony</option>
+                    <option value="CD / Magnetofony">CD / Magnetofony</option>
+                    <option value="Inne">Inne</option>
+                  </select>
+
+                  <select
+                    value={statusFilter}
+                    onChange={(e) => setStatusFilter(e.target.value)}
+                    className="bg-slate-900 border border-slate-800 rounded-xl px-3 py-2 text-xs sm:text-sm text-white focus:outline-none focus:border-amber-500"
+                  >
+                    <option value="Wszystkie">Wszystkie statusy</option>
+                    <option value="Na stanie">Na stanie</option>
+                    <option value="Sprzedane">Sprzedane</option>
+                  </select>
+                </div>
+
+                {/* Tabela sprzętu */}
+                <div className="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden">
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left border-collapse text-xs sm:text-sm">
+                      <thead>
+                        <tr className="bg-slate-950/80 text-slate-400 border-b border-slate-800">
+                          <th className="p-3">Data</th>
+                          <th className="p-3">Sprzęt</th>
+                          <th className="p-3">Kupno</th>
+                          <th className="p-3">Naprawa</th>
+                          <th className="p-3">Transport</th>
+                          <th className="p-3">Ogłosz.</th>
+                          <th className="p-3">Sprzedaż</th>
+                          <th className="p-3">Zysk netto</th>
+                          <th className="p-3 text-right">Akcje</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-800/70">
+                        {filteredItems.map((item) => {
+                          const isSold =
+                            item.sellPrice !== null && item.sellPrice !== '';
+                          const buy = Number(item.buyPrice) || 0;
+                          const rep = Number(item.repairCost) || 0;
+                          const trans = Number(item.transportCost) || 0;
+                          const ad = Number(item.adCost) || 0;
+                          const sell = isSold ? Number(item.sellPrice) || 0 : 0;
+                          const profit = isSold
+                            ? sell - buy - rep - trans - ad
+                            : null;
+                          const isEditing = editingItemId === item.id;
+
+                          return (
+                            <tr
+                              key={item.id}
+                              className="hover:bg-slate-800/40 transition"
+                            >
+                              <td className="p-3 text-slate-400 whitespace-nowrap">
+                                {item.date}
+                              </td>
+                              <td className="p-3">
+                                <div className="font-bold text-white">
+                                  {item.name}
+                                </div>
+                                <div className="flex items-center gap-2 mt-0.5 flex-wrap">
+                                  <span className="px-1.5 py-0.5 rounded bg-slate-800 text-amber-300 text-[10px] font-semibold">
+                                    {item.category}
+                                  </span>
+                                  {item.notes && (
+                                    <span className="text-[11px] text-slate-400">
+                                      {item.notes}
+                                    </span>
+                                  )}
+                                </div>
+                              </td>
+                              <td className="p-3 text-slate-200 whitespace-nowrap">
+                                {buy.toLocaleString('pl-PL')} zł
+                              </td>
+                              <td className="p-3 text-slate-300 whitespace-nowrap">
+                                {isEditing ? (
+                                  <input
+                                    type="number"
+                                    value={editRepairValue}
+                                    onChange={(e) =>
+                                      setEditRepairValue(e.target.value)
+                                    }
+                                    className="w-20 bg-slate-950 border border-amber-500 rounded-lg px-2 py-1 text-xs text-white"
+                                  />
+                                ) : (
+                                  `${rep.toLocaleString('pl-PL')} zł`
+                                )}
+                              </td>
+                              <td className="p-3 text-slate-300 whitespace-nowrap">
+                                {isEditing ? (
+                                  <input
+                                    type="number"
+                                    value={editTransportValue}
+                                    onChange={(e) =>
+                                      setEditTransportValue(e.target.value)
+                                    }
+                                    className="w-20 bg-slate-950 border border-amber-500 rounded-lg px-2 py-1 text-xs text-white"
+                                  />
+                                ) : (
+                                  `${trans.toLocaleString('pl-PL')} zł`
+                                )}
+                              </td>
+                              <td className="p-3 text-slate-300 whitespace-nowrap">
+                                {isEditing ? (
+                                  <input
+                                    type="number"
+                                    value={editAdValue}
+                                    onChange={(e) =>
+                                      setEditAdValue(e.target.value)
+                                    }
+                                    className="w-20 bg-slate-950 border border-amber-500 rounded-lg px-2 py-1 text-xs text-white"
+                                  />
+                                ) : (
+                                  `${ad.toLocaleString('pl-PL')} zł`
+                                )}
+                              </td>
+                              <td className="p-3 whitespace-nowrap">
+                                {isEditing ? (
+                                  <input
+                                    type="number"
+                                    placeholder="Brak"
+                                    value={editSellValue}
+                                    onChange={(e) =>
+                                      setEditSellValue(e.target.value)
+                                    }
+                                    className="w-24 bg-slate-950 border border-emerald-500 rounded-lg px-2 py-1 text-xs text-white"
+                                  />
+                                ) : isSold ? (
+                                  <span className="font-semibold text-white">
+                                    {sell.toLocaleString('pl-PL')} zł
+                                  </span>
+                                ) : (
+                                  <span className="px-2 py-0.5 rounded-md bg-amber-500/15 text-amber-300 border border-amber-500/30 text-[11px] font-semibold">
+                                    Na stanie
+                                  </span>
+                                )}
+                              </td>
+                              <td className="p-3 whitespace-nowrap font-bold">
+                                {profit === null ? (
+                                  <span className="text-slate-500">—</span>
+                                ) : (
+                                  <span
+                                    className={
+                                      profit >= 0
+                                        ? 'text-emerald-400'
+                                        : 'text-rose-400'
+                                    }
+                                  >
+                                    {profit >= 0 ? '+' : ''}
+                                    {profit.toLocaleString('pl-PL')} zł
+                                  </span>
+                                )}
+                              </td>
+                              <td className="p-3 text-right whitespace-nowrap">
+                                <div className="inline-flex items-center gap-1">
+                                  {isEditing ? (
+                                    <>
+                                      <button
+                                        type="button"
+                                        onClick={() => saveEditItem(item.id)}
+                                        className="px-2.5 py-1 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs"
+                                      >
+                                        Zapisz
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => setEditingItemId(null)}
+                                        className="px-2 py-1 rounded-lg bg-slate-800 text-slate-300 text-xs"
+                                      >
+                                        ✕
+                                      </button>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <button
+                                        type="button"
+                                        onClick={() => startEditItem(item)}
+                                        title="Edytuj kwoty / wpisz sprzedaż"
+                                        className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-amber-400"
+                                      >
+                                        <Icon name="edit" className="w-4 h-4" />
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          handleDeleteItem(item.id)
+                                        }
+                                        title="Usuń pozycję"
+                                        className="p-1.5 rounded-lg bg-slate-800 hover:bg-rose-950 text-slate-400 hover:text-rose-400"
+                                      >
+                                        <Icon
+                                          name="trash"
+                                          className="w-4 h-4"
+                                        />
+                                      </button>
+                                    </>
+                                  )}
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                        {filteredItems.length === 0 && (
+                          <tr>
+                            <td
+                              colSpan={9}
+                              className="p-6 text-center text-slate-400 text-xs"
+                            >
+                              Brak pozycji spełniających wybrane filtry.
+                            </td>
+                          </tr>
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </>
+            ) : (
+              /* Podwidok: Rozbicie Roczne i Miesięczne */
+              <div className="space-y-5">
+                <div className="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden">
+                  <div className="px-4 py-3 bg-slate-950/70 border-b border-slate-800 text-xs font-bold uppercase tracking-wider text-amber-400">
+                    Podsumowanie Roczne
+                  </div>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left border-collapse text-xs sm:text-sm">
+                      <thead>
+                        <tr className="bg-slate-950/40 text-slate-400 border-b border-slate-800">
+                          <th className="p-3">Rok</th>
+                          <th className="p-3">Kupno</th>
+                          <th className="p-3">Napr. / Trans. / Ogł.</th>
+                          <th className="p-3">Sprzedaż</th>
+                          <th className="p-3">Zysk ze sprzętu</th>
+                          <th className="p-3">Inne przychody</th>
+                          <th className="p-3">Łączny zysk</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-800/70">
+                        {yearlyBreakdown.map((y) => {
+                          const total = y.equipProfit + y.otherProfit;
+                          return (
+                            <tr key={y.year} className="hover:bg-slate-800/40">
+                              <td className="p-3 font-bold text-white">
+                                {y.year}
+                              </td>
+                              <td className="p-3 text-slate-300">
+                                {y.buy.toLocaleString('pl-PL')} zł
+                              </td>
+                              <td className="p-3 text-slate-400">
+                                {(y.repair + y.transport + y.ad).toLocaleString(
+                                  'pl-PL'
+                                )}{' '}
+                                zł
+                              </td>
+                              <td className="p-3 text-white">
+                                {y.sell.toLocaleString('pl-PL')} zł
+                              </td>
+                              <td className="p-3 font-semibold text-emerald-400">
+                                {y.equipProfit >= 0 ? '+' : ''}
+                                {y.equipProfit.toLocaleString('pl-PL')} zł
+                              </td>
+                              <td className="p-3 text-purple-300">
+                                +{y.otherProfit.toLocaleString('pl-PL')} zł
+                              </td>
+                              <td className="p-3 font-extrabold text-emerald-300">
+                                {total >= 0 ? '+' : ''}
+                                {total.toLocaleString('pl-PL')} zł
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+
+                <div className="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden">
+                  <div className="px-4 py-3 bg-slate-950/70 border-b border-slate-800 text-xs font-bold uppercase tracking-wider text-sky-400">
+                    Podsumowanie Miesięczne
+                  </div>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left border-collapse text-xs sm:text-sm">
+                      <thead>
+                        <tr className="bg-slate-950/40 text-slate-400 border-b border-slate-800">
+                          <th className="p-3">Miesiąc</th>
+                          <th className="p-3">Kupno</th>
+                          <th className="p-3">Koszty dod.</th>
+                          <th className="p-3">Sprzedaż</th>
+                          <th className="p-3">Zysk sprzęt</th>
+                          <th className="p-3">Inne netto</th>
+                          <th className="p-3">Łączny zysk</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-800/70">
+                        {monthlyBreakdown.map((m) => {
+                          const total = m.equipProfit + m.otherProfit;
+                          return (
+                            <tr key={m.ym} className="hover:bg-slate-800/40">
+                              <td className="p-3 font-bold text-white">
+                                {m.label}
+                              </td>
+                              <td className="p-3 text-slate-300">
+                                {m.buy.toLocaleString('pl-PL')} zł
+                              </td>
+                              <td className="p-3 text-slate-400">
+                                {(m.repair + m.transport + m.ad).toLocaleString(
+                                  'pl-PL'
+                                )}{' '}
+                                zł
+                              </td>
+                              <td className="p-3 text-white">
+                                {m.sell.toLocaleString('pl-PL')} zł
+                              </td>
+                              <td className="p-3 font-semibold text-emerald-400">
+                                {m.equipProfit >= 0 ? '+' : ''}
+                                {m.equipProfit.toLocaleString('pl-PL')} zł
+                              </td>
+                              <td className="p-3 text-purple-300">
+                                +{m.otherProfit.toLocaleString('pl-PL')} zł
+                              </td>
+                              <td className="p-3 font-extrabold text-emerald-300">
+                                {total >= 0 ? '+' : ''}
+                                {total.toLocaleString('pl-PL')} zł
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* ====================================================================
             ZAKŁADKA 2: DUŻA MAPA KIEROWCÓW I ODBIORÓW + KONTO GOOGLE MAPS
            ==================================================================== */}
         {activeTab === 'map' && (
