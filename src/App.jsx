@@ -5,6 +5,66 @@ import React, { useState, useMemo, useEffect, useRef } from 'react';
 // ============================================================================
 const STORAGE_KEY = 'audio_klasyki_workspace_v3';
 const FIREBASE_CFG_KEY = 'audio_klasyki_fb_cfg_v1';
+const GOOGLE_MY_MAP_KEY = 'audio_klasyki_gmap_url_v1';
+
+function loadSavedGoogleMyMapUrl() {
+  try {
+    return localStorage.getItem(GOOGLE_MY_MAP_KEY) || '';
+  } catch {
+    return '';
+  }
+}
+
+// Konwersja linku z Moje Mapy Google (google.com/maps/d/...) na adres do osadzenia na stronie
+function parseGoogleMyMapsEmbedUrl(rawInput) {
+  if (!rawInput || typeof rawInput !== 'string') return '';
+  let text = rawInput.trim();
+  const iframeMatch = text.match(/src=["']([^"']+)["']/i);
+  if (iframeMatch && iframeMatch[1]) {
+    text = iframeMatch[1].trim();
+  }
+  const midMatch = text.match(/[?&]mid=([^&"'\s]+)/i);
+  if (midMatch && midMatch[1]) {
+    return `https://www.google.com/maps/d/embed?mid=${midMatch[1]}&ehbc=2E312F`;
+  }
+  if (text.startsWith('https://www.google.com/maps/embed')) {
+    return text;
+  }
+  return '';
+}
+
+// Automatyczne zamienianie wpisanego adresu/kodu pocztowego na dokładne współrzędne na mapie
+async function geocodeAddress(query) {
+  if (!query || !query.trim()) return null;
+  try {
+    const url = `https://nominatim.openstreetmap.org/search?format=json&limit=1&q=${encodeURIComponent(
+      query.trim()
+    )}`;
+    const res = await fetch(url, {
+      headers: { Accept: 'application/json' },
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    if (Array.isArray(data) && data.length > 0) {
+      return {
+        lat: Number(parseFloat(data[0].lat).toFixed(5)),
+        lng: Number(parseFloat(data[0].lon).toFixed(5)),
+      };
+    }
+  } catch {
+    // Brak połączenia z usługą geokodowania — użyj współrzędnych domyślnych
+  }
+  return null;
+}
+
+// Bezpieczne escapowanie tekstu do etykiet HTML na mapie Leaflet
+function escapeHtml(str) {
+  return String(str || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
 
 function parseFirebaseConfig(raw) {
   if (!raw || typeof raw !== 'string') return null;
@@ -286,6 +346,291 @@ function Icon({ name, className = 'w-4 h-4' }) {
     >
       {icons[name] || null}
     </svg>
+  );
+}
+
+// ============================================================================
+// DUŻA, CZYTELNA MAPA INTERAKTYWNA (LEAFLET + OPENSTREETMAP / SATELITA)
+// Pokazuje wszystkie punkty odbioru i wszystkich kierowców na prawdziwej mapie
+// ============================================================================
+function InteractiveLeafletMap({
+  pins,
+  selectedPinId,
+  draftPin,
+  mapStyle,
+  fitTrigger,
+  onSelectPin,
+  onMapClickCoords,
+}) {
+  const containerRef = useRef(null);
+  const mapRef = useRef(null);
+  const tileLayerRef = useRef(null);
+  const markersLayerRef = useRef(null);
+  const [leafletReady, setLeafletReady] = useState(
+    () => typeof window !== 'undefined' && Boolean(window.L)
+  );
+
+  // Dynamiczne ładowanie biblioteki Leaflet (bez dodatkowych instalacji npm)
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    if (window.L) {
+      setLeafletReady(true);
+      return;
+    }
+
+    if (!document.getElementById('leaflet-cdn-css')) {
+      const link = document.createElement('link');
+      link.id = 'leaflet-cdn-css';
+      link.rel = 'stylesheet';
+      link.href = 'https://unpkg.com/leaflet@1.9.4/dist/leaflet.css';
+      document.head.appendChild(link);
+    }
+
+    const existingScript = document.getElementById('leaflet-cdn-js');
+    if (existingScript) {
+      const onLoad = () => setLeafletReady(true);
+      existingScript.addEventListener('load', onLoad);
+      return () => existingScript.removeEventListener('load', onLoad);
+    }
+
+    const script = document.createElement('script');
+    script.id = 'leaflet-cdn-js';
+    script.src = 'https://unpkg.com/leaflet@1.9.4/dist/leaflet.js';
+    script.async = true;
+    script.onload = () => setLeafletReady(true);
+    document.head.appendChild(script);
+  }, []);
+
+  // Inicjalizacja mapy
+  useEffect(() => {
+    if (!leafletReady || !containerRef.current || mapRef.current) return;
+    const L = window.L;
+    if (!L) return;
+
+    const map = L.map(containerRef.current, {
+      center: [51.55, 7.6],
+      zoom: 6,
+      zoomControl: true,
+    });
+
+    const markersLayer = L.layerGroup().addTo(map);
+    mapRef.current = map;
+    markersLayerRef.current = markersLayer;
+
+    map.on('click', (ev) => {
+      if (onMapClickCoords) {
+        onMapClickCoords(
+          Number(ev.latlng.lat.toFixed(5)),
+          Number(ev.latlng.lng.toFixed(5))
+        );
+      }
+    });
+
+    setTimeout(() => {
+      try {
+        map.invalidateSize();
+      } catch {
+        // Ignoruj
+      }
+    }, 200);
+
+    return () => {
+      map.remove();
+      mapRef.current = null;
+      tileLayerRef.current = null;
+      markersLayerRef.current = null;
+    };
+  }, [leafletReady]);
+
+  // Przełączanie podkładu mapy: Czytelna drogowa vs Satelita
+  useEffect(() => {
+    const map = mapRef.current;
+    const L = window.L;
+    if (!map || !L) return;
+
+    if (tileLayerRef.current) {
+      map.removeLayer(tileLayerRef.current);
+    }
+
+    const layer =
+      mapStyle === 'satellite'
+        ? L.tileLayer(
+            'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+            {
+              maxZoom: 18,
+              attribution: 'Esri Satelita',
+            }
+          )
+        : L.tileLayer(
+            'https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png',
+            {
+              maxZoom: 19,
+              attribution: '&copy; OpenStreetMap &copy; CARTO',
+            }
+          );
+
+    layer.addTo(map);
+    tileLayerRef.current = layer;
+  }, [leafletReady, mapStyle]);
+
+  // Rysowanie wszystkich markerów (Kierowcy + Punkty odbioru) z czytelnymi etykietami
+  useEffect(() => {
+    const map = mapRef.current;
+    const layer = markersLayerRef.current;
+    const L = window.L;
+    if (!map || !layer || !L) return;
+
+    layer.clearLayers();
+
+    pins.forEach((pin) => {
+      const lat = Number(pin.lat);
+      const lng = Number(pin.lng);
+      if (Number.isNaN(lat) || Number.isNaN(lng)) return;
+
+      const isPickup = pin.type === 'pickup';
+      const isSelected = pin.id === selectedPinId;
+      const bgColor = pin.done
+        ? '#10b981'
+        : isPickup
+        ? '#f59e0b'
+        : '#0ea5e9';
+      const badgeLetter = pin.done ? '✓' : isPickup ? 'O' : 'K';
+      const shortTitle = escapeHtml(
+        pin.name ||
+          (pin.city || '').split(',')[0].replace(' (DE)', '').replace(' (NL)', '')
+      );
+
+      const iconHtml = `
+        <div style="display:flex;align-items:center;gap:5px;transform:translate(-14px,-14px);white-space:nowrap;opacity:${
+          pin.done ? 0.65 : 1
+        };">
+          <div style="width:28px;height:28px;border-radius:9999px;background:${bgColor};color:#0f172a;font-weight:900;font-size:13px;display:flex;align-items:center;justify-content:center;border:${
+            isSelected ? '3px solid #ffffff' : '2px solid #0f172a'
+          };box-shadow:0 3px 10px rgba(0,0,0,0.45);">
+            ${badgeLetter}
+          </div>
+          <div style="background:rgba(15,23,42,0.92);color:#f8fafc;padding:3px 8px;border-radius:8px;font-size:11px;font-weight:700;border:1px solid ${bgColor};box-shadow:0 2px 8px rgba(0,0,0,0.4);">
+            ${shortTitle}
+          </div>
+        </div>
+      `;
+
+      const markerIcon = L.divIcon({
+        className: 'audio-klasyki-pin',
+        html: iconHtml,
+        iconSize: [28, 28],
+        iconAnchor: [14, 14],
+      });
+
+      const marker = L.marker([lat, lng], {
+        icon: markerIcon,
+        zIndexOffset: isSelected ? 1000 : isPickup ? 500 : 600,
+      }).addTo(layer);
+
+      const mapsHref = `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(
+        pin.city || `${lat},${lng}`
+      )}`;
+
+      const popupHtml = `
+        <div style="min-width:190px;font-family:sans-serif;color:#0f172a;">
+          <div style="font-size:11px;font-weight:800;text-transform:uppercase;color:${
+            isPickup ? '#b45309' : '#0369a1'
+          };">
+            ${isPickup ? 'Odbiór towaru' : 'Kierowca'}${
+              pin.done ? ' (Zakończone)' : ''
+            }
+          </div>
+          ${
+            pin.name
+              ? `<div style="font-size:14px;font-weight:800;margin-top:2px;">${escapeHtml(
+                  pin.name
+                )}</div>`
+              : ''
+          }
+          <div style="font-size:12px;font-weight:700;margin-top:2px;">${escapeHtml(
+            pin.city
+          )}</div>
+          ${
+            pin.phone
+              ? `<div style="font-size:12px;margin-top:4px;"><a href="tel:${escapeHtml(
+                  pin.phone.replace(/\s+/g, '')
+                )}" style="color:#047857;font-weight:700;text-decoration:none;">Tel: ${escapeHtml(
+                  pin.phone
+                )}</a></div>`
+              : ''
+          }
+          ${
+            pin.description
+              ? `<div style="font-size:11px;color:#334155;margin-top:4px;">${escapeHtml(
+                  pin.description
+                )}</div>`
+              : ''
+          }
+          <div style="margin-top:8px;">
+            <a href="${mapsHref}" target="_blank" rel="noopener noreferrer" style="display:inline-block;background:#0ea5e9;color:#ffffff;padding:4px 8px;border-radius:6px;font-size:11px;font-weight:700;text-decoration:none;">
+              Nawiguj w Google Maps →
+            </a>
+          </div>
+        </div>
+      `;
+
+      marker.bindPopup(popupHtml);
+      marker.on('click', () => {
+        if (onSelectPin) onSelectPin(pin.id);
+      });
+    });
+
+    // Znacznik miejsca klikniętego na mapie dla nowego punktu
+    if (draftPin && !Number.isNaN(Number(draftPin.lat))) {
+      const draftIcon = L.divIcon({
+        className: 'audio-klasyki-draft-pin',
+        html: `<div style="width:20px;height:20px;border-radius:9999px;border:3px dashed #ffffff;background:rgba(245,158,11,0.45);box-shadow:0 0 10px rgba(0,0,0,0.6);transform:translate(-10px,-10px);"></div>`,
+        iconSize: [20, 20],
+        iconAnchor: [10, 10],
+      });
+      L.marker([Number(draftPin.lat), Number(draftPin.lng)], {
+        icon: draftIcon,
+        interactive: false,
+      }).addTo(layer);
+    }
+  }, [leafletReady, pins, selectedPinId, draftPin]);
+
+  // Płynne wyśrodkowanie na wybranym punkcie po kliknięciu z listy
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !selectedPinId) return;
+    const found = pins.find((p) => p.id === selectedPinId);
+    if (found && !Number.isNaN(Number(found.lat))) {
+      map.flyTo([Number(found.lat), Number(found.lng)], Math.max(map.getZoom(), 9), {
+        duration: 0.7,
+      });
+    }
+  }, [selectedPinId]);
+
+  // Dopasowanie widoku mapy do wszystkich zapisanych kierowców i odbiorów
+  useEffect(() => {
+    const map = mapRef.current;
+    const L = window.L;
+    if (!map || !L || pins.length === 0) return;
+    const validCoords = pins
+      .filter((p) => !Number.isNaN(Number(p.lat)) && !Number.isNaN(Number(p.lng)))
+      .map((p) => [Number(p.lat), Number(p.lng)]);
+    if (validCoords.length === 1) {
+      map.setView(validCoords[0], 9);
+    } else if (validCoords.length > 1) {
+      map.fitBounds(L.latLngBounds(validCoords), { padding: [55, 55], maxZoom: 11 });
+    }
+  }, [leafletReady, fitTrigger]);
+
+  return (
+    <div className="relative w-full h-[500px] sm:h-[620px] bg-slate-950">
+      <div ref={containerRef} className="w-full h-full z-10" />
+      {!leafletReady && (
+        <div className="absolute inset-0 flex items-center justify-center bg-slate-950 text-slate-300 text-sm">
+          Ładowanie dużej mapy kierowców i odbiorów...
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -591,26 +936,38 @@ export default function App() {
   });
 
   // Stan mapy DE / NL i Google Maps
-  const [mapMode, setMapMode] = useState('google'); // 'google' | 'vector'
+  const [mapMode, setMapMode] = useState('all'); // 'all' (Duża mapa wszystkich punktów) | 'google' (Konto Google Maps)
+  const [leafletStyle, setLeafletStyle] = useState('road'); // 'road' | 'satellite'
+  const [fitBoundsTrigger, setFitBoundsTrigger] = useState(0);
   const [googleZoom, setGoogleZoom] = useState(11);
   const [googleMapType, setGoogleMapType] = useState('m'); // 'm' = drogowa, 'k' = satelita
   const [googleOverview, setGoogleOverview] = useState(false);
+  const [googleMyMapUrl, setGoogleMyMapUrl] = useState(() =>
+    loadSavedGoogleMyMapUrl()
+  );
+  const [showMyMapConfig, setShowMyMapConfig] = useState(false);
+  const [myMapInput, setMyMapInput] = useState('');
+  const [pinFilter, setPinFilter] = useState('all'); // 'all' | 'driver' | 'pickup'
+  const [isGeocoding, setIsGeocoding] = useState(false);
   const [selectedPinId, setSelectedPinId] = useState(
     savedData.pins[0]?.id || null
   );
   const [newPin, setNewPin] = useState({
     type: 'pickup',
+    name: '',
     city: 'Dortmund (DE)',
     phone: '',
     description: '',
     lat: 51.5136,
     lng: 7.4653,
+    coordsManuallySet: false,
   });
 
   // Edycja zapisanego punktu odbioru / kierowcy
   const [editingPinId, setEditingPinId] = useState(null);
   const [editPinForm, setEditPinForm] = useState({
     type: 'pickup',
+    name: '',
     city: '',
     phone: '',
     description: '',
@@ -758,6 +1115,14 @@ export default function App() {
               if (Array.isArray(remote.otherIncomes))
                 setOtherIncomes(remote.otherIncomes);
               if (Array.isArray(remote.ads)) setAds(remote.ads);
+              if (typeof remote.googleMyMapUrl === 'string') {
+                setGoogleMyMapUrl(remote.googleMyMapUrl);
+                try {
+                  localStorage.setItem(GOOGLE_MY_MAP_KEY, remote.googleMyMapUrl);
+                } catch {
+                  // Ignoruj
+                }
+              }
               setTimeout(() => {
                 isRemoteUpdateRef.current = false;
               }, 300);
@@ -765,6 +1130,7 @@ export default function App() {
               justImportedFromLinkRef.current = false;
               fsMod.setDoc(docRef, {
                 ...latestDataRef.current,
+                googleMyMapUrl: loadSavedGoogleMyMapUrl(),
                 updatedAt: Date.now(),
               });
             }
@@ -810,6 +1176,7 @@ export default function App() {
           pins,
           otherIncomes,
           ads,
+          googleMyMapUrl,
           updatedAt: Date.now(),
         })
           .then(() => setLastSyncTime(new Date().toLocaleTimeString('pl-PL')))
@@ -817,7 +1184,7 @@ export default function App() {
       }
     }, 150);
     return () => clearTimeout(timer);
-  }, [items, pins, otherIncomes, ads, fbStatus]);
+  }, [items, pins, otherIncomes, ads, googleMyMapUrl, fbStatus]);
 
   const handleSaveFirebaseConfig = () => {
     const parsed = parseFirebaseConfig(fbInputText);
@@ -1161,20 +1528,11 @@ export default function App() {
   // ==========================================================================
   // AKCJE: MAPA DE / NL I GOOGLE MAPS
   // ==========================================================================
-  const handleVectorMapClick = (e) => {
-    const svg = e.currentTarget;
-    const rect = svg.getBoundingClientRect();
-    const scaleX = MAP_BOUNDS.width / rect.width;
-    const scaleY = MAP_BOUNDS.height / rect.height;
-    const clickX = (e.clientX - rect.left) * scaleX;
-    const clickY = (e.clientY - rect.top) * scaleY;
-    const coords = svgToGeo(clickX, clickY);
-
-    // Znajdź najbliższe miasto orientacyjne
+  const handleMapClickCoords = (lat, lng) => {
     let nearest = DE_NL_CITIES[0];
     let minDist = Infinity;
     DE_NL_CITIES.forEach((c) => {
-      const d = Math.hypot(c.lat - coords.lat, c.lng - coords.lng);
+      const d = Math.hypot(c.lat - lat, c.lng - lng);
       if (d < minDist) {
         minDist = d;
         nearest = c;
@@ -1183,13 +1541,15 @@ export default function App() {
 
     setNewPin((prev) => ({
       ...prev,
-      lat: coords.lat,
-      lng: coords.lng,
+      lat,
+      lng,
+      coordsManuallySet: true,
       city:
-        minDist < 0.8
+        minDist < 0.35
           ? nearest.name
-          : `Okolice ${nearest.name} (${coords.lat.toFixed(2)}, ${coords.lng.toFixed(2)})`,
+          : `Punkt (${lat.toFixed(4)}, ${lng.toFixed(4)})`,
     }));
+    showToast('Zaznaczono punkt na mapie! Uzupełnij opis poniżej i kliknij Zapisz.');
   };
 
   const handleSelectCityPreset = (cityName) => {
@@ -1200,19 +1560,36 @@ export default function App() {
         city: found.name,
         lat: found.lat,
         lng: found.lng,
+        coordsManuallySet: true,
       }));
     }
   };
 
-  const handleAddPin = (e) => {
+  const handleAddPin = async (e) => {
     e.preventDefault();
     if (!newPin.city.trim()) {
       showToast('Podaj miasto, adres lub kod pocztowy punktu.', 'error');
       return;
     }
+
+    let finalLat = Number(newPin.lat) || 51.5136;
+    let finalLng = Number(newPin.lng) || 7.4653;
+
+    // Jeśli użytkownik wpisał adres ręcznie, wyszukaj jego dokładne położenie na mapie
+    if (!newPin.coordsManuallySet) {
+      setIsGeocoding(true);
+      const geo = await geocodeAddress(newPin.city);
+      setIsGeocoding(false);
+      if (geo) {
+        finalLat = geo.lat;
+        finalLng = geo.lng;
+      }
+    }
+
     const created = {
       id: `pin-${Date.now()}`,
       type: newPin.type,
+      name: newPin.name.trim(),
       city: newPin.city.trim(),
       phone: newPin.phone.trim(),
       description:
@@ -1220,42 +1597,69 @@ export default function App() {
         (newPin.type === 'pickup'
           ? 'Odbiór sprzętu audio'
           : 'Kierowca w trasie'),
-      lat: Number(newPin.lat) || 51.5,
-      lng: Number(newPin.lng) || 7.5,
+      lat: finalLat,
+      lng: finalLng,
       done: false,
       createdAt: todayStr,
     };
     setPins((prev) => [created, ...prev]);
     setSelectedPinId(created.id);
     setGoogleOverview(false);
-    setNewPin((prev) => ({ ...prev, phone: '', description: '' }));
-    showToast(`Dodano punkt na mapie: ${created.city}`);
+    setNewPin((prev) => ({
+      ...prev,
+      name: '',
+      phone: '',
+      description: '',
+      coordsManuallySet: false,
+    }));
+    showToast(
+      `Dodano na mapę: ${created.name ? `${created.name} (${created.city})` : created.city}`
+    );
   };
 
   const startEditPin = (pin) => {
     setEditingPinId(pin.id);
     setEditPinForm({
       type: pin.type || 'pickup',
+      name: pin.name || '',
       city: pin.city || '',
       phone: pin.phone || '',
       description: pin.description || '',
     });
   };
 
-  const saveEditPin = (id) => {
+  const saveEditPin = async (id) => {
     if (!editPinForm.city.trim()) {
       showToast('Miasto lub adres nie może być puste.', 'error');
       return;
     }
+    const existing = pins.find((p) => p.id === id);
+    let updatedLat = existing?.lat ?? 51.5136;
+    let updatedLng = existing?.lng ?? 7.4653;
+
+    // Jeśli zmieniono adres, zaktualizuj położenie pinezki na dużej mapie
+    if (existing && editPinForm.city.trim() !== existing.city) {
+      setIsGeocoding(true);
+      const geo = await geocodeAddress(editPinForm.city);
+      setIsGeocoding(false);
+      if (geo) {
+        updatedLat = geo.lat;
+        updatedLng = geo.lng;
+      }
+    }
+
     setPins((prev) =>
       prev.map((p) =>
         p.id === id
           ? {
               ...p,
               type: editPinForm.type,
+              name: editPinForm.name.trim(),
               city: editPinForm.city.trim(),
               phone: editPinForm.phone.trim(),
               description: editPinForm.description.trim(),
+              lat: updatedLat,
+              lng: updatedLng,
             }
           : p
       )
@@ -1264,6 +1668,41 @@ export default function App() {
     setGoogleOverview(false);
     showToast('Zaktualizowano dane punktu / kierowcy.');
   };
+
+  const handleSaveGoogleMyMap = () => {
+    const parsed = parseGoogleMyMapsEmbedUrl(myMapInput);
+    if (!parsed) {
+      showToast(
+        'Wklej link z Moje Mapy Google (zawierający "mid=...") lub kod <iframe>.',
+        'error'
+      );
+      return;
+    }
+    setGoogleMyMapUrl(parsed);
+    try {
+      localStorage.setItem(GOOGLE_MY_MAP_KEY, parsed);
+    } catch {
+      // Ignoruj
+    }
+    setMyMapInput('');
+    setShowMyMapConfig(false);
+    showToast('Połączono Twoją mapę z konta Google Maps!');
+  };
+
+  const handleDisconnectGoogleMyMap = () => {
+    setGoogleMyMapUrl('');
+    try {
+      localStorage.removeItem(GOOGLE_MY_MAP_KEY);
+    } catch {
+      // Ignoruj
+    }
+    showToast('Odłączono mapę Moje Mapy Google.');
+  };
+
+  const filteredPins = useMemo(() => {
+    if (pinFilter === 'all') return pins;
+    return pins.filter((p) => p.type === pinFilter);
+  }, [pins, pinFilter]);
 
   const cancelEditPin = () => {
     setEditingPinId(null);
@@ -1700,754 +2139,44 @@ export default function App() {
       {/* GŁÓWNA ZAWARTOŚĆ */}
       <main className="max-w-7xl mx-auto px-3 sm:px-6 pt-5 space-y-6">
         {/* ====================================================================
-            ZAKŁADKA 1: FINANSE I MAGAZYN + ROZBICIE MIESIĄCE / LATA
-           ==================================================================== */}
-        {activeTab === 'inventory' && (
-          <div className="space-y-5">
-            {/* Pasek wyboru okresu (Rok / Miesiąc) oraz przełącznik Listy / Rozbicia */}
-            <div className="bg-slate-900 border border-slate-800 rounded-2xl p-3.5 sm:p-4 flex flex-col md:flex-row md:items-center justify-between gap-3">
-              <div className="flex flex-wrap items-center gap-2">
-                <div className="flex items-center gap-1.5 text-xs font-semibold text-amber-400 mr-1">
-                  <Icon name="calendar" className="w-4 h-4" />
-                  <span>Okres rozliczeniowy:</span>
-                </div>
-
-                <select
-                  value={selectedYear}
-                  onChange={(e) => setSelectedYear(e.target.value)}
-                  className="bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-xs sm:text-sm text-white focus:outline-none focus:border-amber-500"
-                >
-                  <option value="ALL">Wszystkie lata</option>
-                  {availableYears.map((yr) => (
-                    <option key={yr} value={yr}>
-                      Rok {yr}
-                    </option>
-                  ))}
-                </select>
-
-                <select
-                  value={selectedMonth}
-                  onChange={(e) => setSelectedMonth(e.target.value)}
-                  className="bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-xs sm:text-sm text-white focus:outline-none focus:border-amber-500"
-                >
-                  <option value="ALL">Wszystkie miesiące</option>
-                  {MONTH_NAMES_PL.map((mName, idx) => {
-                    const mVal = String(idx + 1).padStart(2, '0');
-                    return (
-                      <option key={mVal} value={mVal}>
-                        {mName}
-                      </option>
-                    );
-                  })}
-                </select>
-
-                {(selectedYear !== 'ALL' || selectedMonth !== 'ALL') && (
-                  <button
-                    onClick={() => {
-                      setSelectedYear('ALL');
-                      setSelectedMonth('ALL');
-                    }}
-                    className="px-2.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs text-slate-300"
-                  >
-                    Wyczyść filtr
-                  </button>
-                )}
-              </div>
-
-              {/* Przełącznik: Lista sprzętu vs Rozbicie na Miesiące i Lata */}
-              <div className="flex bg-slate-950 p-1 rounded-xl border border-slate-800 self-start md:self-auto">
-                <button
-                  onClick={() => setInventorySubView('list')}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition ${
-                    inventorySubView === 'list'
-                      ? 'bg-amber-500 text-slate-950'
-                      : 'text-slate-400 hover:text-white'
-                  }`}
-                >
-                  Lista sprzętu ({periodItems.length})
-                </button>
-                <button
-                  onClick={() => setInventorySubView('breakdown')}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition ${
-                    inventorySubView === 'breakdown'
-                      ? 'bg-amber-500 text-slate-950'
-                      : 'text-slate-400 hover:text-white'
-                  }`}
-                >
-                  Rozbicie: Miesiące i Lata
-                </button>
-              </div>
-            </div>
-
-            {/* Karty KPI dla wybranego okresu */}
-            <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
-              <div className="bg-slate-900 border border-slate-800 rounded-2xl p-3.5">
-                <div className="text-xs text-slate-400">Sprzedaż (okres)</div>
-                <div className="text-lg sm:text-xl font-bold text-white mt-1">
-                  {periodStats.totalSell.toLocaleString('pl-PL')} zł
-                </div>
-                <div className="text-[11px] text-slate-500 mt-0.5">
-                  Sprzedanych szt.: {periodStats.soldCount}
-                </div>
-              </div>
-
-              <div className="bg-slate-900 border border-slate-800 rounded-2xl p-3.5">
-                <div className="text-xs text-slate-400">Kupno sprzętu</div>
-                <div className="text-lg sm:text-xl font-bold text-sky-400 mt-1">
-                  {periodStats.totalBuy.toLocaleString('pl-PL')} zł
-                </div>
-                <div className="text-[11px] text-slate-500 mt-0.5">
-                  Kupionych szt.: {periodItems.length}
-                </div>
-              </div>
-
-              <div className="bg-slate-900 border border-slate-800 rounded-2xl p-3.5">
-                <div className="text-xs text-slate-400">
-                  Naprawy / Transp. / Ogł.
-                </div>
-                <div className="text-lg sm:text-xl font-bold text-amber-400 mt-1">
-                  {periodStats.totalExtraCosts.toLocaleString('pl-PL')} zł
-                </div>
-                <div className="text-[11px] text-slate-400 mt-0.5">
-                  Napr: {periodStats.totalRepair} • Tr: {periodStats.totalTransport} • Ogł: {periodStats.totalAd} zł
-                </div>
-              </div>
-
-              <div className="bg-slate-900 border border-emerald-500/30 rounded-2xl p-3.5">
-                <div className="text-xs text-emerald-300">
-                  Zysk na czysto (sprzęt)
-                </div>
-                <div
-                  className={`text-lg sm:text-xl font-extrabold mt-1 ${
-                    periodStats.realizedProfit >= 0
-                      ? 'text-emerald-400'
-                      : 'text-rose-400'
-                  }`}
-                >
-                  {periodStats.realizedProfit >= 0 ? '+' : ''}
-                  {periodStats.realizedProfit.toLocaleString('pl-PL')} zł
-                </div>
-                <div className="text-[11px] text-slate-400 mt-0.5">
-                  + inne źródła: {periodStats.otherProfit.toLocaleString('pl-PL')} zł
-                </div>
-              </div>
-
-              <div className="col-span-2 lg:col-span-1 bg-slate-900 border border-slate-800 rounded-2xl p-3.5">
-                <div className="text-xs text-slate-400">Na stanie (włożone)</div>
-                <div className="text-lg sm:text-xl font-bold text-purple-300 mt-1">
-                  {periodStats.stockValue.toLocaleString('pl-PL')} zł
-                </div>
-                <div className="text-[11px] text-slate-500 mt-0.5">
-                  Czeka na klienta: {periodStats.stockCount} szt.
-                </div>
-              </div>
-            </div>
-
-            {/* WIDOK B: ROZBICIE NA MIESIĄCE I LATA */}
-            {inventorySubView === 'breakdown' ? (
-              <div className="space-y-6">
-                {/* Tabela Roczna */}
-                <div className="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden">
-                  <div className="p-4 border-b border-slate-800 flex items-center justify-between">
-                    <h2 className="text-base font-bold text-white flex items-center gap-2">
-                      <Icon name="trending" className="w-5 h-5 text-amber-400" />
-                      Podsumowanie Roczne
-                    </h2>
-                    <span className="text-xs text-slate-400">
-                      Kliknij rok, aby przefiltrować miesiące
-                    </span>
-                  </div>
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-left border-collapse text-xs sm:text-sm">
-                      <thead>
-                        <tr className="bg-slate-950/70 text-slate-400 border-b border-slate-800">
-                          <th className="p-3">Rok</th>
-                          <th className="p-3">Kupno</th>
-                          <th className="p-3">Naprawy</th>
-                          <th className="p-3">Transport</th>
-                          <th className="p-3">Ogłoszenia</th>
-                          <th className="p-3">Sprzedaż</th>
-                          <th className="p-3">Zysk (Sprzęt)</th>
-                          <th className="p-3">Inne (FB/OLX)</th>
-                          <th className="p-3 text-right">Łączny Zysk Netto</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-800/70">
-                        {yearlyBreakdown.map((row) => {
-                          const totalYearProfit =
-                            row.equipProfit + row.otherProfit;
-                          return (
-                            <tr
-                              key={row.year}
-                              onClick={() => setSelectedYear(row.year)}
-                              className="hover:bg-slate-800/50 cursor-pointer transition"
-                            >
-                              <td className="p-3 font-bold text-white">
-                                Rok {row.year}
-                                <div className="text-[11px] font-normal text-slate-400">
-                                  Kupiono: {row.boughtCount} | Sprzedano:{' '}
-                                  {row.soldCount}
-                                </div>
-                              </td>
-                              <td className="p-3 text-sky-400 font-medium">
-                                {row.buy.toLocaleString('pl-PL')} zł
-                              </td>
-                              <td className="p-3 text-amber-400 font-medium">
-                                {row.repair.toLocaleString('pl-PL')} zł
-                              </td>
-                              <td className="p-3 text-orange-300 font-medium">
-                                {row.transport.toLocaleString('pl-PL')} zł
-                              </td>
-                              <td className="p-3 text-pink-300 font-medium">
-                                {row.ad.toLocaleString('pl-PL')} zł
-                              </td>
-                              <td className="p-3 text-white font-semibold">
-                                {row.sell.toLocaleString('pl-PL')} zł
-                              </td>
-                              <td className="p-3 text-emerald-400 font-semibold">
-                                {row.equipProfit >= 0 ? '+' : ''}
-                                {row.equipProfit.toLocaleString('pl-PL')} zł
-                              </td>
-                              <td className="p-3 text-purple-300">
-                                {row.otherProfit >= 0 ? '+' : ''}
-                                {row.otherProfit.toLocaleString('pl-PL')} zł
-                              </td>
-                              <td
-                                className={`p-3 text-right font-extrabold ${
-                                  totalYearProfit >= 0
-                                    ? 'text-emerald-400'
-                                    : 'text-rose-400'
-                                }`}
-                              >
-                                {totalYearProfit >= 0 ? '+' : ''}
-                                {totalYearProfit.toLocaleString('pl-PL')} zł
-                              </td>
-                            </tr>
-                          );
-                        })}
-                      </tbody>
-                    </table>
-                  </div>
-                </div>
-
-                {/* Tabela Miesięczna */}
-                <div className="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden">
-                  <div className="p-4 border-b border-slate-800 flex items-center justify-between">
-                    <h2 className="text-base font-bold text-white flex items-center gap-2">
-                      <Icon name="calendar" className="w-5 h-5 text-sky-400" />
-                      Rozbicie na Miesiące
-                    </h2>
-                    <span className="text-xs text-slate-400">
-                      Kliknij wybrany miesiąc, aby zobaczyć jego sprzęt
-                    </span>
-                  </div>
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-left border-collapse text-xs sm:text-sm">
-                      <thead>
-                        <tr className="bg-slate-950/70 text-slate-400 border-b border-slate-800">
-                          <th className="p-3">Miesiąc</th>
-                          <th className="p-3">Szt. (K / S)</th>
-                          <th className="p-3">Kupno</th>
-                          <th className="p-3">Naprawy</th>
-                          <th className="p-3">Transport</th>
-                          <th className="p-3">Ogłoszenia</th>
-                          <th className="p-3">Sprzedaż</th>
-                          <th className="p-3">Zysk (Sprzęt)</th>
-                          <th className="p-3">Inne</th>
-                          <th className="p-3 text-right">Bilans gotówki</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-800/70">
-                        {monthlyBreakdown.map((m) => {
-                          const cashFlow =
-                            m.sell +
-                            m.otherProfit -
-                            m.buy -
-                            m.repair -
-                            m.transport -
-                            m.ad;
-                          return (
-                            <tr
-                              key={m.ym}
-                              onClick={() => {
-                                setSelectedYear(m.year);
-                                setSelectedMonth(m.month);
-                                setInventorySubView('list');
-                              }}
-                              className="hover:bg-slate-800/60 cursor-pointer transition"
-                            >
-                              <td className="p-3 font-semibold text-white">
-                                {m.label}
-                              </td>
-                              <td className="p-3 text-slate-300">
-                                {m.boughtCount} / {m.soldCount}
-                              </td>
-                              <td className="p-3 text-sky-400">
-                                {m.buy.toLocaleString('pl-PL')} zł
-                              </td>
-                              <td className="p-3 text-amber-400">
-                                {m.repair.toLocaleString('pl-PL')} zł
-                              </td>
-                              <td className="p-3 text-orange-300">
-                                {m.transport.toLocaleString('pl-PL')} zł
-                              </td>
-                              <td className="p-3 text-pink-300">
-                                {m.ad.toLocaleString('pl-PL')} zł
-                              </td>
-                              <td className="p-3 text-white font-semibold">
-                                {m.sell.toLocaleString('pl-PL')} zł
-                              </td>
-                              <td
-                                className={`p-3 font-bold ${
-                                  m.equipProfit >= 0
-                                    ? 'text-emerald-400'
-                                    : 'text-rose-400'
-                                }`}
-                              >
-                                {m.equipProfit >= 0 ? '+' : ''}
-                                {m.equipProfit.toLocaleString('pl-PL')} zł
-                              </td>
-                              <td className="p-3 text-purple-300">
-                                {m.otherProfit >= 0 ? '+' : ''}
-                                {m.otherProfit.toLocaleString('pl-PL')} zł
-                              </td>
-                              <td
-                                className={`p-3 text-right font-semibold ${
-                                  cashFlow >= 0
-                                    ? 'text-emerald-300'
-                                    : 'text-slate-400'
-                                }`}
-                              >
-                                {cashFlow >= 0 ? '+' : ''}
-                                {cashFlow.toLocaleString('pl-PL')} zł
-                              </td>
-                            </tr>
-                          );
-                        })}
-                      </tbody>
-                    </table>
-                  </div>
-                </div>
-              </div>
-            ) : (
-              /* WIDOK A: FORMULARZ DODAWANIA + TABELA SPRZĘTU */
-              <div className="space-y-5">
-                {/* Formularz dodawania */}
-                <form
-                  onSubmit={handleAddItem}
-                  className="bg-slate-900 border border-slate-800 rounded-2xl p-4 space-y-3"
-                >
-                  <div className="text-sm font-bold text-white flex items-center gap-2">
-                    <Icon name="plus" className="w-4 h-4 text-amber-400" />
-                    Dodaj kupiony sprzęt (Kolumny / Wzmacniacz / Inne)
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
-                    <input
-                      type="text"
-                      placeholder="Model (np. Pioneer SA-9500)"
-                      value={newItem.name}
-                      onChange={(e) =>
-                        setNewItem({ ...newItem, name: e.target.value })
-                      }
-                      className="sm:col-span-2 bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs sm:text-sm text-white focus:outline-none focus:border-amber-500"
-                    />
-
-                    <select
-                      value={newItem.category}
-                      onChange={(e) =>
-                        setNewItem({ ...newItem, category: e.target.value })
-                      }
-                      className="bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs sm:text-sm text-white focus:outline-none focus:border-amber-500"
-                    >
-                      <option value="Kolumny">Kolumny</option>
-                      <option value="Wzmacniacze">Wzmacniacze</option>
-                      <option value="Inne">Inne</option>
-                    </select>
-
-                    <input
-                      type="date"
-                      value={newItem.date}
-                      onChange={(e) =>
-                        setNewItem({ ...newItem, date: e.target.value })
-                      }
-                      className="bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs sm:text-sm text-white focus:outline-none focus:border-amber-500"
-                    />
-                  </div>
-
-                  <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5">
-                    <input
-                      type="number"
-                      min="0"
-                      step="any"
-                      placeholder="Kupno (zł)"
-                      value={newItem.buyPrice}
-                      onChange={(e) =>
-                        setNewItem({ ...newItem, buyPrice: e.target.value })
-                      }
-                      className="bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs sm:text-sm text-white focus:outline-none focus:border-amber-500"
-                    />
-
-                    <input
-                      type="number"
-                      min="0"
-                      step="any"
-                      placeholder="Naprawa (zł)"
-                      value={newItem.repairCost}
-                      onChange={(e) =>
-                        setNewItem({ ...newItem, repairCost: e.target.value })
-                      }
-                      className="bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs sm:text-sm text-white focus:outline-none focus:border-amber-500"
-                    />
-
-                    <input
-                      type="number"
-                      min="0"
-                      step="any"
-                      placeholder="Koszt transportu (zł)"
-                      value={newItem.transportCost}
-                      onChange={(e) =>
-                        setNewItem({
-                          ...newItem,
-                          transportCost: e.target.value,
-                        })
-                      }
-                      className="bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs sm:text-sm text-white focus:outline-none focus:border-orange-500"
-                    />
-
-                    <input
-                      type="number"
-                      min="0"
-                      step="any"
-                      placeholder="Koszt ogłoszenia (zł)"
-                      value={newItem.adCost}
-                      onChange={(e) =>
-                        setNewItem({ ...newItem, adCost: e.target.value })
-                      }
-                      className="bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs sm:text-sm text-white focus:outline-none focus:border-pink-500"
-                    />
-
-                    <input
-                      type="number"
-                      min="0"
-                      step="any"
-                      placeholder="Sprzedaż (puste=stan)"
-                      value={newItem.sellPrice}
-                      onChange={(e) =>
-                        setNewItem({ ...newItem, sellPrice: e.target.value })
-                      }
-                      className="col-span-2 sm:col-span-1 bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs sm:text-sm text-white focus:outline-none focus:border-emerald-500"
-                    />
-                  </div>
-
-                  <div className="flex flex-col sm:flex-row gap-2.5">
-                    <input
-                      type="text"
-                      placeholder="Notatka (skąd kupione, zakres naprawy, stan wizualny...)"
-                      value={newItem.notes}
-                      onChange={(e) =>
-                        setNewItem({ ...newItem, notes: e.target.value })
-                      }
-                      className="flex-1 bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs sm:text-sm text-white focus:outline-none focus:border-amber-500"
-                    />
-                    <button
-                      type="submit"
-                      className="px-5 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs sm:text-sm flex items-center justify-center gap-1.5 transition"
-                    >
-                      <Icon name="plus" className="w-4 h-4" />
-                      <span>Dodaj do tabeli</span>
-                    </button>
-                  </div>
-                </form>
-
-                {/* Pasek wyszukiwania i filtrów kategorii */}
-                <div className="flex flex-col md:flex-row gap-2.5 justify-between">
-                  <div className="relative flex-1 max-w-md">
-                    <span className="absolute left-3 top-2.5 text-slate-400">
-                      <Icon name="search" className="w-4 h-4" />
-                    </span>
-                    <input
-                      type="text"
-                      placeholder="Szukaj modelu lub notatki..."
-                      value={searchQuery}
-                      onChange={(e) => setSearchQuery(e.target.value)}
-                      className="w-full bg-slate-900 border border-slate-800 rounded-xl pl-9 pr-3 py-2 text-xs sm:text-sm text-white focus:outline-none focus:border-amber-500"
-                    />
-                  </div>
-
-                  <div className="flex flex-wrap gap-1.5">
-                    {['Wszystkie', 'Kolumny', 'Wzmacniacze', 'Inne'].map(
-                      (cat) => (
-                        <button
-                          key={cat}
-                          onClick={() => setCategoryFilter(cat)}
-                          className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition ${
-                            categoryFilter === cat
-                              ? 'bg-sky-500 text-slate-950'
-                              : 'bg-slate-900 text-slate-300 border border-slate-800 hover:bg-slate-800'
-                          }`}
-                        >
-                          {cat}
-                        </button>
-                      )
-                    )}
-
-                    <select
-                      value={statusFilter}
-                      onChange={(e) => setStatusFilter(e.target.value)}
-                      className="bg-slate-900 border border-slate-800 rounded-xl px-3 py-1.5 text-xs text-slate-200 focus:outline-none"
-                    >
-                      <option value="Wszystkie">Status: Wszystkie</option>
-                      <option value="Na stanie">Tylko Na stanie</option>
-                      <option value="Sprzedane">Tylko Sprzedane</option>
-                    </select>
-                  </div>
-                </div>
-
-                {/* Tabela sprzętu */}
-                <div className="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden">
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-left border-collapse text-xs sm:text-sm">
-                      <thead>
-                        <tr className="bg-slate-950/80 text-slate-400 border-b border-slate-800">
-                          <th className="p-3">Data</th>
-                          <th className="p-3">Sprzęt i notatka</th>
-                          <th className="p-3">Kategoria</th>
-                          <th className="p-3">Kupno</th>
-                          <th className="p-3">Naprawa</th>
-                          <th className="p-3">Transport</th>
-                          <th className="p-3">Ogłoszenie</th>
-                          <th className="p-3">Sprzedaż</th>
-                          <th className="p-3">Zysk netto</th>
-                          <th className="p-3 text-right">Akcje</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-800/70">
-                        {filteredItems.length === 0 ? (
-                          <tr>
-                            <td
-                              colSpan={10}
-                              className="p-8 text-center text-slate-400"
-                            >
-                              Brak pozycji spełniających wybrane kryteria.
-                            </td>
-                          </tr>
-                        ) : (
-                          filteredItems.map((item) => {
-                            const isSold =
-                              item.sellPrice !== null && item.sellPrice !== '';
-                            const trans = Number(item.transportCost) || 0;
-                            const ad = Number(item.adCost) || 0;
-                            const profit = isSold
-                              ? Number(item.sellPrice) -
-                                Number(item.buyPrice) -
-                                Number(item.repairCost) -
-                                trans -
-                                ad
-                              : null;
-                            const isEditing = editingItemId === item.id;
-
-                            return (
-                              <tr
-                                key={item.id}
-                                className="hover:bg-slate-800/40 transition"
-                              >
-                                <td className="p-3 text-slate-400 whitespace-nowrap">
-                                  {item.date}
-                                </td>
-                                <td className="p-3">
-                                  <div className="font-bold text-white">
-                                    {item.name}
-                                  </div>
-                                  {item.notes && (
-                                    <div className="text-xs text-slate-400 mt-0.5">
-                                      {item.notes}
-                                    </div>
-                                  )}
-                                </td>
-                                <td className="p-3">
-                                  <span
-                                    className={`px-2 py-0.5 rounded-md text-xs font-semibold ${
-                                      item.category === 'Kolumny'
-                                        ? 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
-                                        : item.category === 'Wzmacniacze'
-                                        ? 'bg-sky-500/15 text-sky-300 border border-sky-500/30'
-                                        : 'bg-purple-500/15 text-purple-300 border border-purple-500/30'
-                                    }`}
-                                  >
-                                    {item.category}
-                                  </span>
-                                </td>
-                                <td className="p-3 text-slate-200 whitespace-nowrap">
-                                  {Number(item.buyPrice).toLocaleString('pl-PL')}{' '}
-                                  zł
-                                </td>
-                                <td className="p-3 text-amber-300 whitespace-nowrap">
-                                  {isEditing ? (
-                                    <input
-                                      type="number"
-                                      value={editRepairValue}
-                                      onChange={(e) =>
-                                        setEditRepairValue(e.target.value)
-                                      }
-                                      className="w-20 bg-slate-950 border border-amber-500 rounded px-2 py-1 text-xs text-white"
-                                    />
-                                  ) : (
-                                    `${Number(item.repairCost).toLocaleString(
-                                      'pl-PL'
-                                    )} zł`
-                                  )}
-                                </td>
-                                <td className="p-3 text-orange-300 whitespace-nowrap">
-                                  {isEditing ? (
-                                    <input
-                                      type="number"
-                                      value={editTransportValue}
-                                      onChange={(e) =>
-                                        setEditTransportValue(e.target.value)
-                                      }
-                                      className="w-20 bg-slate-950 border border-orange-500 rounded px-2 py-1 text-xs text-white"
-                                    />
-                                  ) : (
-                                    `${trans.toLocaleString('pl-PL')} zł`
-                                  )}
-                                </td>
-                                <td className="p-3 text-pink-300 whitespace-nowrap">
-                                  {isEditing ? (
-                                    <input
-                                      type="number"
-                                      value={editAdValue}
-                                      onChange={(e) =>
-                                        setEditAdValue(e.target.value)
-                                      }
-                                      className="w-20 bg-slate-950 border border-pink-500 rounded px-2 py-1 text-xs text-white"
-                                    />
-                                  ) : (
-                                    `${ad.toLocaleString('pl-PL')} zł`
-                                  )}
-                                </td>
-                                <td className="p-3 whitespace-nowrap">
-                                  {isEditing ? (
-                                    <input
-                                      type="number"
-                                      placeholder="Kwota"
-                                      value={editSellValue}
-                                      onChange={(e) =>
-                                        setEditSellValue(e.target.value)
-                                      }
-                                      className="w-24 bg-slate-950 border border-emerald-500 rounded px-2 py-1 text-xs text-white"
-                                    />
-                                  ) : isSold ? (
-                                    <span className="font-semibold text-white">
-                                      {Number(item.sellPrice).toLocaleString(
-                                        'pl-PL'
-                                      )}{' '}
-                                      zł
-                                    </span>
-                                  ) : (
-                                    <span className="px-2 py-0.5 rounded-full text-[11px] bg-slate-800 text-amber-300 border border-amber-500/30">
-                                      Na stanie
-                                    </span>
-                                  )}
-                                </td>
-                                <td className="p-3 whitespace-nowrap">
-                                  {isSold ? (
-                                    <span
-                                      className={`font-extrabold ${
-                                        profit >= 0
-                                          ? 'text-emerald-400'
-                                          : 'text-rose-400'
-                                      }`}
-                                    >
-                                      {profit >= 0 ? '+' : ''}
-                                      {profit.toLocaleString('pl-PL')} zł
-                                    </span>
-                                  ) : (
-                                    <span className="text-slate-500 text-xs">
-                                      —
-                                    </span>
-                                  )}
-                                </td>
-                                <td className="p-3 text-right whitespace-nowrap">
-                                  <div className="inline-flex items-center gap-1.5">
-                                    {isEditing ? (
-                                      <button
-                                        onClick={() => saveEditItem(item.id)}
-                                        className="px-2.5 py-1 rounded-lg bg-emerald-500 text-slate-950 font-bold text-xs"
-                                      >
-                                        Zapisz
-                                      </button>
-                                    ) : (
-                                      <button
-                                        onClick={() => startEditItem(item)}
-                                        title="Wpisz sprzedaż / edytuj naprawę"
-                                        className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300"
-                                      >
-                                        <Icon name="edit" className="w-4 h-4" />
-                                      </button>
-                                    )}
-                                    <button
-                                      onClick={() => handleDeleteItem(item.id)}
-                                      title="Usuń pozycję"
-                                      className="p-1.5 rounded-lg bg-slate-800 hover:bg-rose-950 text-slate-400 hover:text-rose-400"
-                                    >
-                                      <Icon name="trash" className="w-4 h-4" />
-                                    </button>
-                                  </div>
-                                </td>
-                              </tr>
-                            );
-                          })
-                        )}
-                      </tbody>
-                    </table>
-                  </div>
-                </div>
-              </div>
-            )}
-          </div>
-        )}
-
-        {/* ====================================================================
-            ZAKŁADKA 2: MAPA NIEMIEC I HOLANDII + GOOGLE MAPS
+            ZAKŁADKA 2: DUŻA MAPA KIEROWCÓW I ODBIORÓW + KONTO GOOGLE MAPS
            ==================================================================== */}
         {activeTab === 'map' && (
           <div className="space-y-5">
-            {/* Górny pasek akcji mapy */}
-            <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 flex flex-col md:flex-row md:items-center justify-between gap-3">
+            {/* Górny pasek wyboru jednej z dwóch map */}
+            <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
               <div>
                 <h2 className="text-base sm:text-lg font-bold text-white flex items-center gap-2">
                   <Icon name="map" className="w-5 h-5 text-amber-400" />
-                  Logistyka: Mapy Google (Niemcy i Holandia)
+                  Mapy Logistyczne: Kierowcy, Odbiory i Twoje Konto Google Maps
                 </h2>
                 <p className="text-xs text-slate-400 mt-0.5">
-                  Kliknij dowolny punkt z listy, aby zobaczyć dokładną
-                  lokalizację na Google Maps, edytować numer kierowcy lub wysłać
-                  trasę.
+                  Mapa 1 pokazuje wszystkich kierowców i odbiory naraz. Mapa 2
+                  łączy się bezpośrednio z Twoim kontem Google Maps (Moje Mapy).
                 </p>
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
                 <div className="flex bg-slate-950 p-1 rounded-xl border border-slate-800">
                   <button
-                    onClick={() => setMapMode('google')}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition ${
-                      mapMode === 'google'
-                        ? 'bg-sky-500 text-slate-950'
-                        : 'text-slate-400 hover:text-white'
+                    onClick={() => setMapMode('all')}
+                    className={`px-3.5 py-2 rounded-lg text-xs font-bold transition ${
+                      mapMode === 'all'
+                        ? 'bg-amber-500 text-slate-950 shadow'
+                        : 'text-slate-300 hover:text-white'
                     }`}
                   >
-                    Mapy Google (Czytelna)
+                    1. Duża Mapa: Kierowcy i Odbiory
                   </button>
                   <button
-                    onClick={() => setMapMode('vector')}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition ${
-                      mapMode === 'vector'
-                        ? 'bg-amber-500 text-slate-950'
-                        : 'text-slate-400 hover:text-white'
+                    onClick={() => setMapMode('google')}
+                    className={`px-3.5 py-2 rounded-lg text-xs font-bold transition ${
+                      mapMode === 'google'
+                        ? 'bg-sky-500 text-slate-950 shadow'
+                        : 'text-slate-300 hover:text-white'
                     }`}
                   >
-                    Wszystkie punkty DE/NL
+                    2. Moje Konto Google Maps
                   </button>
                 </div>
 
@@ -2458,26 +2187,118 @@ export default function App() {
                   className="px-3.5 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs flex items-center gap-1.5 transition"
                 >
                   <Icon name="route" className="w-4 h-4" />
-                  <span>Trasa wszystkich odbiorów w Google Maps</span>
+                  <span>Wyznacz trasę odbiorów w Google Maps</span>
                 </a>
               </div>
             </div>
 
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-              {/* Lewa kolumna: Czytelna Mapa Google / Mapa poglądowa */}
-              <div className="lg:col-span-7 bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden flex flex-col">
-                {mapMode === 'google' ? (
-                  <div className="flex flex-col h-[520px] sm:h-[600px]">
-                    {/* Pasek narzędzi mapy Google */}
-                    <div className="px-3 py-2.5 bg-slate-950 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
+            {/* PEŁNOSZEROKOŚCIOWA, DUŻA MAPA (MAPA 1 LUB MAPA 2) */}
+            <div className="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden shadow-xl">
+              {mapMode === 'all' ? (
+                <div className="flex flex-col">
+                  {/* Pasek sterowania Dużą Mapą Kierowców i Odbiorów */}
+                  <div className="px-4 py-3 bg-slate-950 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="flex flex-wrap items-center gap-4">
+                      <span className="flex items-center gap-1.5 text-amber-300 font-bold">
+                        <span className="w-5 h-5 rounded-full bg-amber-500 text-slate-950 inline-flex items-center justify-center text-[11px] font-black">
+                          O
+                        </span>
+                        Odbiory ({pins.filter((p) => p.type === 'pickup' && !p.done).length})
+                      </span>
+                      <span className="flex items-center gap-1.5 text-sky-300 font-bold">
+                        <span className="w-5 h-5 rounded-full bg-sky-500 text-slate-950 inline-flex items-center justify-center text-[11px] font-black">
+                          K
+                        </span>
+                        Kierowcy ({pins.filter((p) => p.type === 'driver' && !p.done).length})
+                      </span>
+                      <span className="hidden md:inline text-slate-400">
+                        Kliknij na mapę, aby zaznaczyć nowe miejsce, lub kliknij
+                        pinezkę, aby zobaczyć szczegóły.
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setFitBoundsTrigger((n) => n + 1)}
+                        className="px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-300 font-bold transition"
+                      >
+                        Pokaż wszystkie punkty
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setLeafletStyle((s) =>
+                            s === 'road' ? 'satellite' : 'road'
+                          )
+                        }
+                        className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold transition"
+                      >
+                        {leafletStyle === 'road'
+                          ? 'Widok: Satelita'
+                          : 'Widok: Mapa drogowa'}
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Prawdziwa, duża mapa Leaflet ze wszystkimi kierowcami i odbiorami */}
+                  <InteractiveLeafletMap
+                    pins={filteredPins}
+                    selectedPinId={selectedPin?.id || null}
+                    draftPin={newPin}
+                    mapStyle={leafletStyle}
+                    fitTrigger={fitBoundsTrigger}
+                    onSelectPin={(id) => setSelectedPinId(id)}
+                    onMapClickCoords={handleMapClickCoords}
+                  />
+                </div>
+              ) : (
+                <div className="flex flex-col">
+                  {/* Pasek połączenia z kontem Google Maps (Moje Mapy Google) */}
+                  <div className="px-4 py-3 bg-slate-950 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span
+                        className={`px-2.5 py-1 rounded-lg font-bold ${
+                          googleMyMapUrl
+                            ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                            : 'bg-sky-500/20 text-sky-300 border border-sky-500/40'
+                        }`}
+                      >
+                        {googleMyMapUrl
+                          ? 'Połączono: Moje Mapy Google (Twoje konto)'
+                          : 'Tryb podglądu Google Maps'}
+                      </span>
+
+                      <button
+                        type="button"
+                        onClick={() => setShowMyMapConfig((v) => !v)}
+                        className="px-3 py-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 font-bold transition"
+                      >
+                        {googleMyMapUrl
+                          ? 'Zmień mapę z konta Google'
+                          : 'Podepnij swoją mapę z konta Google'}
+                      </button>
+
+                      <a
+                        href="https://www.google.com/maps/d/"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold flex items-center gap-1"
+                      >
+                        <Icon name="external" className="w-3.5 h-3.5" />
+                        <span>Otwórz Moje Mapy Google</span>
+                      </a>
+                    </div>
+
+                    {!googleMyMapUrl && (
                       <div className="flex items-center gap-1.5">
                         <button
                           type="button"
                           onClick={() => setGoogleOverview(false)}
-                          className={`px-2.5 py-1 rounded-lg font-semibold transition ${
+                          className={`px-2.5 py-1 rounded-lg font-semibold ${
                             !googleOverview
                               ? 'bg-sky-500 text-slate-950'
-                              : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+                              : 'bg-slate-800 text-slate-300'
                           }`}
                         >
                           Wybrany punkt
@@ -2485,17 +2306,14 @@ export default function App() {
                         <button
                           type="button"
                           onClick={() => setGoogleOverview(true)}
-                          className={`px-2.5 py-1 rounded-lg font-semibold transition ${
+                          className={`px-2.5 py-1 rounded-lg font-semibold ${
                             googleOverview
                               ? 'bg-sky-500 text-slate-950'
-                              : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+                              : 'bg-slate-800 text-slate-300'
                           }`}
                         >
                           Całe DE / NL
                         </button>
-                      </div>
-
-                      <div className="flex items-center gap-1.5">
                         <button
                           type="button"
                           onClick={() =>
@@ -2503,9 +2321,7 @@ export default function App() {
                           }
                           className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold"
                         >
-                          {googleMapType === 'm'
-                            ? 'Widok: Satelita'
-                            : 'Widok: Mapa drogowa'}
+                          {googleMapType === 'm' ? 'Satelita' : 'Drogowa'}
                         </button>
                         {!googleOverview && (
                           <div className="flex items-center bg-slate-800 rounded-lg overflow-hidden border border-slate-700">
@@ -2514,20 +2330,15 @@ export default function App() {
                               onClick={() =>
                                 setGoogleZoom((z) => Math.max(5, z - 2))
                               }
-                              title="Oddal mapę"
                               className="px-2.5 py-1 hover:bg-slate-700 text-white font-bold"
                             >
                               −
                             </button>
-                            <span className="px-2 text-[11px] text-slate-300">
-                              Zoom
-                            </span>
                             <button
                               type="button"
                               onClick={() =>
                                 setGoogleZoom((z) => Math.min(18, z + 2))
                               }
-                              title="Przybliż mapę"
                               className="px-2.5 py-1 hover:bg-slate-700 text-white font-bold"
                             >
                               +
@@ -2535,362 +2346,301 @@ export default function App() {
                           </div>
                         )}
                       </div>
-                    </div>
-
-                    {/* Właściwa mapa Google Maps */}
-                    <iframe
-                      title="Mapa Google Maps - Audio Klasyki"
-                      className="w-full flex-1 border-0 bg-slate-200"
-                      loading="lazy"
-                      allowFullScreen
-                      referrerPolicy="no-referrer-when-downgrade"
-                      src={googleEmbedUrl}
-                    />
-
-                    {/* Pasek szczegółów wybranego punktu pod mapą */}
-                    {selectedPin && (
-                      <div className="p-3.5 bg-slate-950 border-t border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
-                        <div className="space-y-0.5">
-                          <div className="flex items-center gap-2 flex-wrap">
-                            <span
-                              className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
-                                selectedPin.type === 'pickup'
-                                  ? 'bg-amber-500/20 text-amber-300'
-                                  : 'bg-sky-500/20 text-sky-300'
-                              }`}
-                            >
-                              {selectedPin.type === 'pickup'
-                                ? 'Odbiór'
-                                : 'Kierowca'}
-                            </span>
-                            <span className="font-bold text-white text-sm">
-                              {selectedPin.city}
-                            </span>
-                            {selectedPin.phone && (
-                              <a
-                                href={`tel:${selectedPin.phone.replace(/\s+/g, '')}`}
-                                className="text-emerald-400 hover:text-emerald-300 font-semibold flex items-center gap-1"
-                              >
-                                <Icon name="phone" className="w-3.5 h-3.5" />
-                                <span>{selectedPin.phone}</span>
-                              </a>
-                            )}
-                          </div>
-                          <div className="text-slate-400">
-                            {selectedPin.description}
-                          </div>
-                        </div>
-
-                        <a
-                          href={getGoogleMapsPinUrl(selectedPin)}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="px-3.5 py-2 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 font-bold whitespace-nowrap flex items-center justify-center gap-1.5 transition"
-                        >
-                          <Icon name="external" className="w-3.5 h-3.5" />
-                          <span>Nawiguj w Google Maps</span>
-                        </a>
-                      </div>
                     )}
                   </div>
-                ) : (
-                  <div className="relative bg-slate-950">
-                    <svg
-                      viewBox={`0 0 ${MAP_BOUNDS.width} ${MAP_BOUNDS.height}`}
-                      onClick={handleVectorMapClick}
-                      className="w-full h-auto cursor-crosshair select-none block"
-                    >
-                      {/* Tło morza */}
-                      <rect
-                        width={MAP_BOUNDS.width}
-                        height={MAP_BOUNDS.height}
-                        fill="#071120"
-                      />
 
-                      {/* Siatka współrzędnych */}
-                      {[100, 200, 300, 400, 500, 600, 700].map((gx) => (
-                        <line
-                          key={`gx-${gx}`}
-                          x1={gx}
-                          y1={0}
-                          x2={gx}
-                          y2={MAP_BOUNDS.height}
-                          stroke="#1e293b"
-                          strokeWidth="1"
-                          strokeDasharray="4 4"
-                        />
-                      ))}
-                      {[100, 200, 300, 400, 500].map((gy) => (
-                        <line
-                          key={`gy-${gy}`}
-                          x1={0}
-                          y1={gy}
-                          x2={MAP_BOUNDS.width}
-                          y2={gy}
-                          stroke="#1e293b"
-                          strokeWidth="1"
-                          strokeDasharray="4 4"
-                        />
-                      ))}
-
-                      {/* Kontur Holandii (NL) */}
-                      <polygon
-                        points="125,220 215,155 268,165 265,245 235,305 180,350 95,345 75,295"
-                        fill="#132a46"
-                        stroke="#38bdf8"
-                        strokeWidth="2.5"
-                      />
-                      <text
-                        x="155"
-                        y="255"
-                        fill="#7dd3fc"
-                        fontSize="16"
-                        fontWeight="bold"
-                        opacity="0.55"
-                      >
-                        HOLANDIA (NL)
-                      </text>
-
-                      {/* Kontur Niemiec (DE) */}
-                      <polygon
-                        points="268,165 375,85 450,95 530,130 695,150 735,280 650,360 725,470 670,565 440,585 335,555 270,460 225,380 235,305 265,245"
-                        fill="#17253b"
-                        stroke="#f59e0b"
-                        strokeWidth="2.5"
-                      />
-                      <text
-                        x="435"
-                        y="330"
-                        fill="#fcd34d"
-                        fontSize="20"
-                        fontWeight="bold"
-                        opacity="0.45"
-                      >
-                        NIEMCY (DE)
-                      </text>
-
-                      {/* Główne miasta orientacyjne */}
-                      {DE_NL_CITIES.map((city) => {
-                        const pt = geoToSvg(city.lat, city.lng);
-                        return (
-                          <g key={city.name} opacity="0.75">
-                            <circle
-                              cx={pt.x}
-                              cy={pt.y}
-                              r="3.5"
-                              fill="#94a3b8"
-                            />
-                            <text
-                              x={pt.x + 6}
-                              y={pt.y + 3}
-                              fill="#cbd5e1"
-                              fontSize="10"
-                            >
-                              {city.name
-                                .replace(' (DE)', '')
-                                .replace(' (NL)', '')}
-                            </text>
-                          </g>
-                        );
-                      })}
-
-                      {/* Podgląd miejsca klikniętego do dodania */}
-                      {(() => {
-                        const draftPt = geoToSvg(newPin.lat, newPin.lng);
-                        return (
-                          <g>
-                            <circle
-                              cx={draftPt.x}
-                              cy={draftPt.y}
-                              r="12"
-                              fill="none"
-                              stroke="#ffffff"
-                              strokeWidth="2"
-                              strokeDasharray="3 3"
-                            />
-                            <circle
-                              cx={draftPt.x}
-                              cy={draftPt.y}
-                              r="4"
-                              fill="#ffffff"
-                            />
-                          </g>
-                        );
-                      })()}
-
-                      {/* Zapisane pinezki odbiorów i kierowców */}
-                      {pins.map((pin) => {
-                        const pt = geoToSvg(pin.lat, pin.lng);
-                        const isPickup = pin.type === 'pickup';
-                        const isSelected = selectedPin?.id === pin.id;
-                        return (
-                          <g
-                            key={pin.id}
-                            onClick={(ev) => {
-                              ev.stopPropagation();
-                              setSelectedPinId(pin.id);
-                              setGoogleOverview(false);
-                              setMapMode('google');
-                            }}
-                            className="cursor-pointer"
-                            opacity={pin.done ? 0.45 : 1}
-                          >
-                            {isSelected && (
-                              <circle
-                                cx={pt.x}
-                                cy={pt.y}
-                                r="18"
-                                fill={isPickup ? '#f59e0b' : '#38bdf8'}
-                                opacity="0.28"
-                              />
-                            )}
-                            <circle
-                              cx={pt.x}
-                              cy={pt.y}
-                              r="9"
-                              fill={isPickup ? '#f59e0b' : '#0ea5e9'}
-                              stroke="#0f172a"
-                              strokeWidth="2.5"
-                            />
-                            <text
-                              x={pt.x}
-                              y={pt.y + 3.5}
-                              textAnchor="middle"
-                              fill="#0f172a"
-                              fontSize="10"
-                              fontWeight="bold"
-                            >
-                              {isPickup ? 'O' : 'K'}
-                            </text>
-                          </g>
-                        );
-                      })}
-                    </svg>
-
-                    {/* Legenda na dole mapy */}
-                    <div className="px-4 py-2.5 bg-slate-900/95 border-t border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
-                      <div className="flex items-center gap-4">
-                        <span className="flex items-center gap-1.5 text-amber-300 font-semibold">
-                          <span className="w-3 h-3 rounded-full bg-amber-500 inline-block" />
-                          O = Odbiór towaru
-                        </span>
-                        <span className="flex items-center gap-1.5 text-sky-300 font-semibold">
-                          <span className="w-3 h-3 rounded-full bg-sky-500 inline-block" />
-                          K = Kierowca
-                        </span>
+                  {/* Panel podpinania Moje Mapy Google (połączone z kontem Google) */}
+                  {showMyMapConfig && (
+                    <div className="p-4 bg-slate-900 border-b border-sky-500/40 space-y-2.5 text-xs">
+                      <div className="font-bold text-sky-300">
+                        Jak podpiąć swoją mapę z konta Google Maps (synchronizuje
+                        się na komputer i telefon):
                       </div>
-                      <span className="text-slate-400">
-                        Kliknij pinezkę, aby zbliżyć ją na Google Maps
+                      <ol className="list-decimal list-inside space-y-1 text-slate-300">
+                        <li>
+                          Wejdź na{' '}
+                          <a
+                            href="https://www.google.com/maps/d/"
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="text-sky-400 underline font-semibold"
+                          >
+                            google.com/maps/d
+                          </a>{' '}
+                          (zaloguj się na swoje konto Google) i otwórz swoją
+                          mapę (lub utwórz nową).
+                        </li>
+                        <li>
+                          Kliknij przycisk <strong>Udostępnij</strong> i włącz{' '}
+                          <em>„Każdy, kto ma ten link, może wyświetlać”</em>.
+                        </li>
+                        <li>
+                          Skopiuj link z paska przeglądarki (zawiera{' '}
+                          <code className="text-amber-300">mid=...</code>) i
+                          wklej go poniżej:
+                        </li>
+                      </ol>
+
+                      <div className="flex flex-col sm:flex-row gap-2">
+                        <input
+                          type="text"
+                          placeholder="Wklej link z Moje Mapy Google (np. https://www.google.com/maps/d/edit?mid=...)"
+                          value={myMapInput}
+                          onChange={(e) => setMyMapInput(e.target.value)}
+                          className="flex-1 bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-sky-500"
+                        />
+                        <button
+                          type="button"
+                          onClick={handleSaveGoogleMyMap}
+                          className="px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold"
+                        >
+                          Zapisz moją mapę
+                        </button>
+                        {googleMyMapUrl && (
+                          <button
+                            type="button"
+                            onClick={handleDisconnectGoogleMyMap}
+                            className="px-3 py-2 rounded-xl bg-rose-950 hover:bg-rose-900 text-rose-200 font-semibold"
+                          >
+                            Odłącz
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Duże okno Google Maps / Moje Mapy Google */}
+                  <iframe
+                    title="Mapa Google Maps - Konto Google"
+                    className="w-full h-[500px] sm:h-[620px] border-0 bg-slate-200"
+                    loading="lazy"
+                    allowFullScreen
+                    referrerPolicy="no-referrer-when-downgrade"
+                    src={googleMyMapUrl || googleEmbedUrl}
+                  />
+                </div>
+              )}
+
+              {/* Pasek aktywnego punktu pod dużą mapą */}
+              {selectedPin && (
+                <div className="p-3.5 bg-slate-950 border-t border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+                  <div className="space-y-0.5">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span
+                        className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
+                          selectedPin.type === 'pickup'
+                            ? 'bg-amber-500/20 text-amber-300'
+                            : 'bg-sky-500/20 text-sky-300'
+                        }`}
+                      >
+                        {selectedPin.type === 'pickup' ? 'Odbiór' : 'Kierowca'}
                       </span>
+                      {selectedPin.name && (
+                        <span className="font-extrabold text-amber-300 text-sm">
+                          {selectedPin.name}
+                        </span>
+                      )}
+                      <span className="font-bold text-white text-sm">
+                        {selectedPin.city}
+                      </span>
+                      {selectedPin.phone && (
+                        <a
+                          href={`tel:${selectedPin.phone.replace(/\s+/g, '')}`}
+                          className="text-emerald-400 hover:text-emerald-300 font-semibold flex items-center gap-1"
+                        >
+                          <Icon name="phone" className="w-3.5 h-3.5" />
+                          <span>{selectedPin.phone}</span>
+                        </a>
+                      )}
+                    </div>
+                    <div className="text-slate-400">
+                      {selectedPin.description}
                     </div>
                   </div>
-                )}
-              </div>
 
-              {/* Prawa kolumna: Formularz dodawania punktu + Edytowalna Lista punktów */}
-              <div className="lg:col-span-5 space-y-4">
-                <form
-                  onSubmit={handleAddPin}
-                  className="bg-slate-900 border border-slate-800 rounded-2xl p-4 space-y-3"
-                >
-                  <div className="text-sm font-bold text-white flex items-center gap-2">
-                    <Icon name="pin" className="w-4 h-4 text-amber-400" />
-                    Dodaj punkt odbioru lub kierowcę
-                  </div>
-
-                  <div className="grid grid-cols-2 gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setNewPin({ ...newPin, type: 'pickup' })}
-                      className={`py-2 px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 border transition ${
-                        newPin.type === 'pickup'
-                          ? 'bg-amber-500/20 border-amber-500 text-amber-300'
-                          : 'bg-slate-950 border-slate-800 text-slate-400'
-                      }`}
+                  <div className="flex items-center gap-2">
+                    <a
+                      href={getGoogleMapsPinUrl(selectedPin)}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="px-3.5 py-2 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 font-bold whitespace-nowrap flex items-center justify-center gap-1.5 transition"
                     >
-                      <Icon name="pin" className="w-4 h-4" />
-                      <span>Odbiór towaru</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => setNewPin({ ...newPin, type: 'driver' })}
-                      className={`py-2 px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 border transition ${
-                        newPin.type === 'driver'
-                          ? 'bg-sky-500/20 border-sky-500 text-sky-300'
-                          : 'bg-slate-950 border-slate-800 text-slate-400'
-                      }`}
-                    >
-                      <Icon name="truck" className="w-4 h-4" />
-                      <span>Kierowca</span>
-                    </button>
+                      <Icon name="external" className="w-3.5 h-3.5" />
+                      <span>Otwórz w Google Maps</span>
+                    </a>
                   </div>
+                </div>
+              )}
+            </div>
 
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                    <select
-                      onChange={(e) => handleSelectCityPreset(e.target.value)}
-                      value=""
-                      className="bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-slate-300 focus:outline-none focus:border-amber-500"
-                    >
-                      <option value="">Szybki wybór miasta DE/NL...</option>
-                      {DE_NL_CITIES.map((c) => (
-                        <option key={c.name} value={c.name}>
-                          {c.name}
-                        </option>
-                      ))}
-                    </select>
+            {/* DOLNA SEKCJA: FORMULARZ ZAPISYWANIA KIEROWCÓW/ODBIORÓW + LISTA */}
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+              {/* Lewa strona: Ulepszony formularz zapisywania kierowców i odbiorów */}
+              <form
+                onSubmit={handleAddPin}
+                className="lg:col-span-5 bg-slate-900 border border-slate-800 rounded-2xl p-4 space-y-3 h-fit"
+              >
+                <div className="text-sm font-bold text-white flex items-center gap-2">
+                  <Icon name="pin" className="w-4 h-4 text-amber-400" />
+                  Zapisz kierowcę lub punkt odbioru na mapie
+                </div>
 
-                    <input
-                      type="text"
-                      placeholder="Dokładny adres / Miasto / Kod"
-                      value={newPin.city}
-                      onChange={(e) =>
-                        setNewPin({ ...newPin, city: e.target.value })
-                      }
-                      className="bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-amber-500"
-                    />
-                  </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setNewPin({ ...newPin, type: 'pickup' })}
+                    className={`py-2.5 px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 border transition ${
+                      newPin.type === 'pickup'
+                        ? 'bg-amber-500/20 border-amber-500 text-amber-300'
+                        : 'bg-slate-950 border-slate-800 text-slate-400'
+                    }`}
+                  >
+                    <Icon name="pin" className="w-4 h-4" />
+                    <span>Odbiór towaru</span>
+                  </button>
 
-                  <input
-                    type="tel"
-                    placeholder={
+                  <button
+                    type="button"
+                    onClick={() => setNewPin({ ...newPin, type: 'driver' })}
+                    className={`py-2.5 px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 border transition ${
                       newPin.type === 'driver'
-                        ? 'Numer telefonu kierowcy (np. +48 500 600 700)'
-                        : 'Telefon do sprzedającego / kontaktu (opcjonalnie)'
-                    }
-                    value={newPin.phone}
-                    onChange={(e) =>
-                      setNewPin({ ...newPin, phone: e.target.value })
-                    }
-                    className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-emerald-500"
-                  />
+                        ? 'bg-sky-500/20 border-sky-500 text-sky-300'
+                        : 'bg-slate-950 border-slate-800 text-slate-400'
+                    }`}
+                  >
+                    <Icon name="truck" className="w-4 h-4" />
+                    <span>Kierowca</span>
+                  </button>
+                </div>
+
+                <input
+                  type="text"
+                  placeholder={
+                    newPin.type === 'driver'
+                      ? 'Imię i nazwisko kierowcy (np. Marek – Bus A2)'
+                      : 'Nazwa sprzętu / sprzedającego (np. Kolumny JBL)'
+                  }
+                  value={newPin.name}
+                  onChange={(e) =>
+                    setNewPin({ ...newPin, name: e.target.value })
+                  }
+                  className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-amber-500"
+                />
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <select
+                    onChange={(e) => handleSelectCityPreset(e.target.value)}
+                    value=""
+                    className="bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-slate-300 focus:outline-none focus:border-amber-500"
+                  >
+                    <option value="">Szybki wybór miasta DE/NL...</option>
+                    {DE_NL_CITIES.map((c) => (
+                      <option key={c.name} value={c.name}>
+                        {c.name}
+                      </option>
+                    ))}
+                  </select>
 
                   <input
                     type="text"
-                    placeholder="Co do odbioru / imię kierowcy i trasa..."
-                    value={newPin.description}
+                    placeholder="Dokładny adres / Miasto / Kod"
+                    value={newPin.city}
                     onChange={(e) =>
-                      setNewPin({ ...newPin, description: e.target.value })
+                      setNewPin({
+                        ...newPin,
+                        city: e.target.value,
+                        coordsManuallySet: false,
+                      })
                     }
-                    className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-amber-500"
+                    className="bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-amber-500"
                   />
+                </div>
 
-                  <button
-                    type="submit"
-                    className="w-full py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs sm:text-sm flex items-center justify-center gap-1.5 transition"
-                  >
-                    <Icon name="plus" className="w-4 h-4" />
-                    <span>Zapisz punkt na mapie</span>
-                  </button>
-                </form>
+                <input
+                  type="tel"
+                  placeholder={
+                    newPin.type === 'driver'
+                      ? 'Numer telefonu kierowcy (np. +48 500 600 700)'
+                      : 'Telefon kontaktowy (opcjonalnie)'
+                  }
+                  value={newPin.phone}
+                  onChange={(e) =>
+                    setNewPin({ ...newPin, phone: e.target.value })
+                  }
+                  className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-emerald-500"
+                />
 
-                {/* Lista zapisanych punktów z pełną edycją */}
-                <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 space-y-2.5 max-h-[460px] overflow-y-auto">
+                <input
+                  type="text"
+                  placeholder={
+                    newPin.type === 'driver'
+                      ? 'Trasa / wolne miejsce na busie / termin powrotu...'
+                      : 'Szczegóły odbioru (co odebrać, czy opłacone, godziny...)'
+                  }
+                  value={newPin.description}
+                  onChange={(e) =>
+                    setNewPin({ ...newPin, description: e.target.value })
+                  }
+                  className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-amber-500"
+                />
+
+                <button
+                  type="submit"
+                  disabled={isGeocoding}
+                  className="w-full py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-60 text-slate-950 font-bold text-xs sm:text-sm flex items-center justify-center gap-1.5 transition"
+                >
+                  <Icon name="plus" className="w-4 h-4" />
+                  <span>
+                    {isGeocoding
+                      ? 'Wyszukiwanie adresu na mapie...'
+                      : newPin.type === 'driver'
+                      ? 'Zapisz kierowcę na mapie'
+                      : 'Zapisz punkt odbioru na mapie'}
+                  </span>
+                </button>
+              </form>
+
+              {/* Prawa strona: Lista kierowców i punktów odbioru z filtrami i edycją */}
+              <div className="lg:col-span-7 bg-slate-900 border border-slate-800 rounded-2xl p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="text-xs font-bold uppercase tracking-wider text-slate-400">
-                    Zapisane punkty i kierowcy ({pins.length})
+                    Zapisani kierowcy i odbiory ({filteredPins.length})
                   </div>
 
-                  {pins.map((pin) => {
+                  <div className="flex bg-slate-950 p-1 rounded-xl border border-slate-800 text-xs">
+                    {[
+                      { id: 'all', label: `Wszystkie (${pins.length})` },
+                      {
+                        id: 'driver',
+                        label: `Kierowcy (${
+                          pins.filter((p) => p.type === 'driver').length
+                        })`,
+                      },
+                      {
+                        id: 'pickup',
+                        label: `Odbiory (${
+                          pins.filter((p) => p.type === 'pickup').length
+                        })`,
+                      },
+                    ].map((f) => (
+                      <button
+                        key={f.id}
+                        type="button"
+                        onClick={() => setPinFilter(f.id)}
+                        className={`px-2.5 py-1 rounded-lg font-semibold transition ${
+                          pinFilter === f.id
+                            ? 'bg-amber-500 text-slate-950'
+                            : 'text-slate-400 hover:text-white'
+                        }`}
+                      >
+                        {f.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3 max-h-[500px] overflow-y-auto pr-1">
+                  {filteredPins.map((pin) => {
                     const isPickup = pin.type === 'pickup';
                     const isEditing = editingPinId === pin.id;
                     const mapsUrl = getGoogleMapsPinUrl(pin);
@@ -2899,10 +2649,10 @@ export default function App() {
                       return (
                         <div
                           key={pin.id}
-                          className="p-3.5 rounded-xl border border-amber-500 bg-slate-950 space-y-2.5"
+                          className="p-3.5 rounded-xl border border-amber-500 bg-slate-950 space-y-2.5 md:col-span-2"
                         >
                           <div className="text-xs font-bold text-amber-400">
-                            Edycja punktu / kierowcy
+                            Edycja danych kierowcy / punktu odbioru
                           </div>
 
                           <div className="grid grid-cols-2 gap-1.5">
@@ -2939,6 +2689,19 @@ export default function App() {
                               Kierowca
                             </button>
                           </div>
+
+                          <input
+                            type="text"
+                            placeholder="Imię kierowcy / nazwa sprzętu"
+                            value={editPinForm.name}
+                            onChange={(e) =>
+                              setEditPinForm({
+                                ...editPinForm,
+                                name: e.target.value,
+                              })
+                            }
+                            className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-white focus:outline-none focus:border-amber-500"
+                          />
 
                           <input
                             type="text"
@@ -2982,10 +2745,11 @@ export default function App() {
                           <div className="flex gap-2 pt-1">
                             <button
                               type="button"
+                              disabled={isGeocoding}
                               onClick={() => saveEditPin(pin.id)}
                               className="flex-1 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs"
                             >
-                              Zapisz zmiany
+                              {isGeocoding ? 'Aktualizuję...' : 'Zapisz zmiany'}
                             </button>
                             <button
                               type="button"
@@ -3006,9 +2770,9 @@ export default function App() {
                           setSelectedPinId(pin.id);
                           setGoogleOverview(false);
                         }}
-                        className={`p-3 rounded-xl border transition cursor-pointer ${
+                        className={`p-3 rounded-xl border transition cursor-pointer flex flex-col justify-between ${
                           selectedPin?.id === pin.id
-                            ? 'bg-slate-800/90 border-amber-500/60'
+                            ? 'bg-slate-800/90 border-amber-500/70'
                             : 'bg-slate-950/80 border-slate-800 hover:border-slate-700'
                         } ${pin.done ? 'opacity-55' : ''}`}
                       >
@@ -3024,15 +2788,21 @@ export default function App() {
                               >
                                 {isPickup ? 'Odbiór' : 'Kierowca'}
                               </span>
-                              <span
-                                className={`font-bold text-xs sm:text-sm ${
-                                  pin.done
-                                    ? 'line-through text-slate-400'
-                                    : 'text-white'
-                                }`}
-                              >
-                                {pin.city}
-                              </span>
+                              {pin.name && (
+                                <span className="font-extrabold text-xs text-amber-300">
+                                  {pin.name}
+                                </span>
+                              )}
+                            </div>
+
+                            <div
+                              className={`font-bold text-xs sm:text-sm mt-1 ${
+                                pin.done
+                                  ? 'line-through text-slate-400'
+                                  : 'text-white'
+                              }`}
+                            >
+                              {pin.city}
                             </div>
 
                             {pin.phone && (
@@ -3054,7 +2824,7 @@ export default function App() {
                                 e.stopPropagation();
                                 startEditPin(pin);
                               }}
-                              title="Edytuj adres, numer lub opis"
+                              title="Edytuj dane"
                               className="p-1.5 rounded-lg bg-slate-800 text-slate-300 hover:text-amber-400"
                             >
                               <Icon name="edit" className="w-3.5 h-3.5" />
@@ -3089,7 +2859,7 @@ export default function App() {
                         </div>
 
                         {/* Przyciski szybkiego kontaktu i Google Maps */}
-                        <div className="mt-2.5 pt-2 border-t border-slate-800/80 flex flex-wrap gap-2">
+                        <div className="mt-2.5 pt-2 border-t border-slate-800/80 flex flex-wrap gap-1.5">
                           {pin.phone && (
                             <a
                               href={`tel:${pin.phone.replace(/\s+/g, '')}`}
@@ -3108,24 +2878,25 @@ export default function App() {
                             className="px-2.5 py-1 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 text-sky-300 text-[11px] font-semibold flex items-center gap-1"
                           >
                             <Icon name="external" className="w-3 h-3" />
-                            <span>Otwórz w Mapach Google</span>
+                            <span>Google Maps</span>
                           </a>
                           <button
                             type="button"
                             onClick={(e) => {
                               e.stopPropagation();
+                              const namePart = pin.name ? `${pin.name} - ` : '';
                               const phonePart = pin.phone
                                 ? ` | Tel: ${pin.phone}`
                                 : '';
                               copyTextToClipboard(
-                                `Audio Klasyki - ${pin.city}: ${pin.description}${phonePart} | Nawigacja: ${mapsUrl}`,
+                                `Audio Klasyki - ${namePart}${pin.city}: ${pin.description}${phonePart} | Nawigacja: ${mapsUrl}`,
                                 'Skopiowano punkt, telefon i link Google Maps!'
                               );
                             }}
                             className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] font-semibold flex items-center gap-1"
                           >
                             <Icon name="copy" className="w-3 h-3" />
-                            <span>Wyślij kierowcy</span>
+                            <span>Wyślij</span>
                           </button>
                         </div>
                       </div>
