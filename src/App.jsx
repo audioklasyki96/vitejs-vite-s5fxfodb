@@ -266,6 +266,11 @@ function Icon({ name, className = 'w-4 h-4' }) {
         <path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z" />
       </>
     ),
+    phone: (
+      <>
+        <path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92z" />
+      </>
+    ),
   };
 
   return (
@@ -341,6 +346,7 @@ const DEFAULT_PINS = [
     id: 'pin-1',
     type: 'pickup',
     city: 'Eindhoven (NL)',
+    phone: '+31 6 1234 5678',
     description: '2x Kolumny Canton GLE 100 + wzmacniacz Sony TA-F70',
     lat: 51.4416,
     lng: 5.4697,
@@ -351,6 +357,7 @@ const DEFAULT_PINS = [
     id: 'pin-2',
     type: 'pickup',
     city: 'Dortmund (DE)',
+    phone: '+49 170 9876543',
     description: 'Zestaw Vintage Philips + gramofon Dual 701 (opłacone)',
     lat: 51.5136,
     lng: 7.4653,
@@ -361,6 +368,7 @@ const DEFAULT_PINS = [
     id: 'pin-3',
     type: 'driver',
     city: 'Venlo (NL)',
+    phone: '+48 501 234 567',
     description: 'Kierowca Marek – trasa powrotna A40 / A2',
     lat: 51.3704,
     lng: 6.1724,
@@ -583,16 +591,29 @@ export default function App() {
   });
 
   // Stan mapy DE / NL i Google Maps
-  const [mapMode, setMapMode] = useState('vector'); // 'vector' | 'google'
+  const [mapMode, setMapMode] = useState('google'); // 'google' | 'vector'
+  const [googleZoom, setGoogleZoom] = useState(11);
+  const [googleMapType, setGoogleMapType] = useState('m'); // 'm' = drogowa, 'k' = satelita
+  const [googleOverview, setGoogleOverview] = useState(false);
   const [selectedPinId, setSelectedPinId] = useState(
     savedData.pins[0]?.id || null
   );
   const [newPin, setNewPin] = useState({
     type: 'pickup',
     city: 'Dortmund (DE)',
+    phone: '',
     description: '',
     lat: 51.5136,
     lng: 7.4653,
+  });
+
+  // Edycja zapisanego punktu odbioru / kierowcy
+  const [editingPinId, setEditingPinId] = useState(null);
+  const [editPinForm, setEditPinForm] = useState({
+    type: 'pickup',
+    city: '',
+    phone: '',
+    description: '',
   });
 
   // Formularz innych przychodów
@@ -1186,13 +1207,14 @@ export default function App() {
   const handleAddPin = (e) => {
     e.preventDefault();
     if (!newPin.city.trim()) {
-      showToast('Podaj miasto lub kod pocztowy punktu.', 'error');
+      showToast('Podaj miasto, adres lub kod pocztowy punktu.', 'error');
       return;
     }
     const created = {
       id: `pin-${Date.now()}`,
       type: newPin.type,
       city: newPin.city.trim(),
+      phone: newPin.phone.trim(),
       description:
         newPin.description.trim() ||
         (newPin.type === 'pickup'
@@ -1205,8 +1227,46 @@ export default function App() {
     };
     setPins((prev) => [created, ...prev]);
     setSelectedPinId(created.id);
-    setNewPin((prev) => ({ ...prev, description: '' }));
+    setGoogleOverview(false);
+    setNewPin((prev) => ({ ...prev, phone: '', description: '' }));
     showToast(`Dodano punkt na mapie: ${created.city}`);
+  };
+
+  const startEditPin = (pin) => {
+    setEditingPinId(pin.id);
+    setEditPinForm({
+      type: pin.type || 'pickup',
+      city: pin.city || '',
+      phone: pin.phone || '',
+      description: pin.description || '',
+    });
+  };
+
+  const saveEditPin = (id) => {
+    if (!editPinForm.city.trim()) {
+      showToast('Miasto lub adres nie może być puste.', 'error');
+      return;
+    }
+    setPins((prev) =>
+      prev.map((p) =>
+        p.id === id
+          ? {
+              ...p,
+              type: editPinForm.type,
+              city: editPinForm.city.trim(),
+              phone: editPinForm.phone.trim(),
+              description: editPinForm.description.trim(),
+            }
+          : p
+      )
+    );
+    setEditingPinId(null);
+    setGoogleOverview(false);
+    showToast('Zaktualizowano dane punktu / kierowcy.');
+  };
+
+  const cancelEditPin = () => {
+    setEditingPinId(null);
   };
 
   const togglePinDone = (id) => {
@@ -1218,11 +1278,12 @@ export default function App() {
   const handleDeletePin = (id) => {
     setPins((prev) => prev.filter((p) => p.id !== id));
     if (selectedPinId === id) setSelectedPinId(null);
+    if (editingPinId === id) setEditingPinId(null);
     showToast('Usunięto punkt z mapy.');
   };
 
   const getGoogleMapsPinUrl = (pin) => {
-    const query = encodeURIComponent(`${pin.city} (${pin.lat},${pin.lng})`);
+    const query = encodeURIComponent(pin.city || `${pin.lat},${pin.lng}`);
     return `https://www.google.com/maps/search/?api=1&query=${query}`;
   };
 
@@ -1235,13 +1296,23 @@ export default function App() {
       return getGoogleMapsPinUrl(activePickups[0]);
     }
     const waypoints = activePickups
-      .map((p) => encodeURIComponent(`${p.lat},${p.lng}`))
+      .map((p) => encodeURIComponent(p.city || `${p.lat},${p.lng}`))
       .join('/');
     return `https://www.google.com/maps/dir/${waypoints}`;
   };
 
   const selectedPin =
     pins.find((p) => p.id === selectedPinId) || pins[0] || null;
+
+  const googleEmbedUrl = useMemo(() => {
+    if (googleOverview || !selectedPin) {
+      return `https://maps.google.com/maps?q=51.5,7.2&t=${googleMapType}&z=6&ie=UTF8&iwloc=&output=embed&hl=pl`;
+    }
+    const query = encodeURIComponent(
+      selectedPin.city || `${selectedPin.lat},${selectedPin.lng}`
+    );
+    return `https://maps.google.com/maps?q=${query}&t=${googleMapType}&z=${googleZoom}&ie=UTF8&iwloc=B&output=embed&hl=pl`;
+  }, [googleOverview, selectedPin, googleMapType, googleZoom]);
 
   // ==========================================================================
   // AKCJE: PRZYCHODY INNE & SKUTECZNOŚĆ REKLAM
@@ -2347,26 +2418,17 @@ export default function App() {
               <div>
                 <h2 className="text-base sm:text-lg font-bold text-white flex items-center gap-2">
                   <Icon name="map" className="w-5 h-5 text-amber-400" />
-                  Logistyka: Niemcy i Holandia + Mapy Google
+                  Logistyka: Mapy Google (Niemcy i Holandia)
                 </h2>
                 <p className="text-xs text-slate-400 mt-0.5">
-                  Kliknij dowolny punkt na mapie Niemiec lub Holandii, aby
-                  oznaczyć odbiór towaru lub trasę kierowcy.
+                  Kliknij dowolny punkt z listy, aby zobaczyć dokładną
+                  lokalizację na Google Maps, edytować numer kierowcy lub wysłać
+                  trasę.
                 </p>
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
                 <div className="flex bg-slate-950 p-1 rounded-xl border border-slate-800">
-                  <button
-                    onClick={() => setMapMode('vector')}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition ${
-                      mapMode === 'vector'
-                        ? 'bg-amber-500 text-slate-950'
-                        : 'text-slate-400 hover:text-white'
-                    }`}
-                  >
-                    Mapa DE / NL (Kliknij punkt)
-                  </button>
                   <button
                     onClick={() => setMapMode('google')}
                     className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition ${
@@ -2375,7 +2437,17 @@ export default function App() {
                         : 'text-slate-400 hover:text-white'
                     }`}
                   >
-                    Podgląd Map Google
+                    Mapy Google (Czytelna)
+                  </button>
+                  <button
+                    onClick={() => setMapMode('vector')}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition ${
+                      mapMode === 'vector'
+                        ? 'bg-amber-500 text-slate-950'
+                        : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    Wszystkie punkty DE/NL
                   </button>
                 </div>
 
@@ -2392,9 +2464,136 @@ export default function App() {
             </div>
 
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-              {/* Lewa kolumna: Interaktywna Mapa */}
+              {/* Lewa kolumna: Czytelna Mapa Google / Mapa poglądowa */}
               <div className="lg:col-span-7 bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden flex flex-col">
-                {mapMode === 'vector' ? (
+                {mapMode === 'google' ? (
+                  <div className="flex flex-col h-[520px] sm:h-[600px]">
+                    {/* Pasek narzędzi mapy Google */}
+                    <div className="px-3 py-2.5 bg-slate-950 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setGoogleOverview(false)}
+                          className={`px-2.5 py-1 rounded-lg font-semibold transition ${
+                            !googleOverview
+                              ? 'bg-sky-500 text-slate-950'
+                              : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+                          }`}
+                        >
+                          Wybrany punkt
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setGoogleOverview(true)}
+                          className={`px-2.5 py-1 rounded-lg font-semibold transition ${
+                            googleOverview
+                              ? 'bg-sky-500 text-slate-950'
+                              : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+                          }`}
+                        >
+                          Całe DE / NL
+                        </button>
+                      </div>
+
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setGoogleMapType((t) => (t === 'm' ? 'k' : 'm'))
+                          }
+                          className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold"
+                        >
+                          {googleMapType === 'm'
+                            ? 'Widok: Satelita'
+                            : 'Widok: Mapa drogowa'}
+                        </button>
+                        {!googleOverview && (
+                          <div className="flex items-center bg-slate-800 rounded-lg overflow-hidden border border-slate-700">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setGoogleZoom((z) => Math.max(5, z - 2))
+                              }
+                              title="Oddal mapę"
+                              className="px-2.5 py-1 hover:bg-slate-700 text-white font-bold"
+                            >
+                              −
+                            </button>
+                            <span className="px-2 text-[11px] text-slate-300">
+                              Zoom
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setGoogleZoom((z) => Math.min(18, z + 2))
+                              }
+                              title="Przybliż mapę"
+                              className="px-2.5 py-1 hover:bg-slate-700 text-white font-bold"
+                            >
+                              +
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Właściwa mapa Google Maps */}
+                    <iframe
+                      title="Mapa Google Maps - Audio Klasyki"
+                      className="w-full flex-1 border-0 bg-slate-200"
+                      loading="lazy"
+                      allowFullScreen
+                      referrerPolicy="no-referrer-when-downgrade"
+                      src={googleEmbedUrl}
+                    />
+
+                    {/* Pasek szczegółów wybranego punktu pod mapą */}
+                    {selectedPin && (
+                      <div className="p-3.5 bg-slate-950 border-t border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+                        <div className="space-y-0.5">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span
+                              className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
+                                selectedPin.type === 'pickup'
+                                  ? 'bg-amber-500/20 text-amber-300'
+                                  : 'bg-sky-500/20 text-sky-300'
+                              }`}
+                            >
+                              {selectedPin.type === 'pickup'
+                                ? 'Odbiór'
+                                : 'Kierowca'}
+                            </span>
+                            <span className="font-bold text-white text-sm">
+                              {selectedPin.city}
+                            </span>
+                            {selectedPin.phone && (
+                              <a
+                                href={`tel:${selectedPin.phone.replace(/\s+/g, '')}`}
+                                className="text-emerald-400 hover:text-emerald-300 font-semibold flex items-center gap-1"
+                              >
+                                <Icon name="phone" className="w-3.5 h-3.5" />
+                                <span>{selectedPin.phone}</span>
+                              </a>
+                            )}
+                          </div>
+                          <div className="text-slate-400">
+                            {selectedPin.description}
+                          </div>
+                        </div>
+
+                        <a
+                          href={getGoogleMapsPinUrl(selectedPin)}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="px-3.5 py-2 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 font-bold whitespace-nowrap flex items-center justify-center gap-1.5 transition"
+                        >
+                          <Icon name="external" className="w-3.5 h-3.5" />
+                          <span>Nawiguj w Google Maps</span>
+                        </a>
+                      </div>
+                    )}
+                  </div>
+                ) : (
                   <div className="relative bg-slate-950">
                     <svg
                       viewBox={`0 0 ${MAP_BOUNDS.width} ${MAP_BOUNDS.height}`}
@@ -2487,7 +2686,9 @@ export default function App() {
                               fill="#cbd5e1"
                               fontSize="10"
                             >
-                              {city.name.replace(' (DE)', '').replace(' (NL)', '')}
+                              {city.name
+                                .replace(' (DE)', '')
+                                .replace(' (NL)', '')}
                             </text>
                           </g>
                         );
@@ -2528,6 +2729,8 @@ export default function App() {
                             onClick={(ev) => {
                               ev.stopPropagation();
                               setSelectedPinId(pin.id);
+                              setGoogleOverview(false);
+                              setMapMode('google');
                             }}
                             className="cursor-pointer"
                             opacity={pin.done ? 0.45 : 1}
@@ -2577,48 +2780,14 @@ export default function App() {
                         </span>
                       </div>
                       <span className="text-slate-400">
-                        Kliknij w dowolne miejsce na mapie, aby ustawić punkt
+                        Kliknij pinezkę, aby zbliżyć ją na Google Maps
                       </span>
                     </div>
-                  </div>
-                ) : (
-                  /* Osadzone Mapy Google */
-                  <div className="flex flex-col h-[460px]">
-                    <iframe
-                      title="Podgląd Map Google"
-                      className="w-full flex-1 border-0"
-                      loading="lazy"
-                      src={`https://maps.google.com/maps?q=${
-                        selectedPin
-                          ? `${selectedPin.lat},${selectedPin.lng}`
-                          : '51.5,7.5'
-                      }&z=7&output=embed`}
-                    />
-                    {selectedPin && (
-                      <div className="p-3 bg-slate-950 border-t border-slate-800 flex items-center justify-between gap-2 text-xs">
-                        <div>
-                          <span className="font-bold text-white">
-                            Wybrany punkt: {selectedPin.city}
-                          </span>
-                          <span className="text-slate-400 ml-2">
-                            ({selectedPin.description})
-                          </span>
-                        </div>
-                        <a
-                          href={getGoogleMapsPinUrl(selectedPin)}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="px-3 py-1.5 rounded-lg bg-sky-500 text-slate-950 font-bold whitespace-nowrap"
-                        >
-                          Otwórz w aplikacji Google Maps
-                        </a>
-                      </div>
-                    )}
                   </div>
                 )}
               </div>
 
-              {/* Prawa kolumna: Formularz dodawania punktu + Lista punktów */}
+              {/* Prawa kolumna: Formularz dodawania punktu + Edytowalna Lista punktów */}
               <div className="lg:col-span-5 space-y-4">
                 <form
                   onSubmit={handleAddPin}
@@ -2673,7 +2842,7 @@ export default function App() {
 
                     <input
                       type="text"
-                      placeholder="Miasto / Kod pocztowy"
+                      placeholder="Dokładny adres / Miasto / Kod"
                       value={newPin.city}
                       onChange={(e) =>
                         setNewPin({ ...newPin, city: e.target.value })
@@ -2681,6 +2850,20 @@ export default function App() {
                       className="bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-amber-500"
                     />
                   </div>
+
+                  <input
+                    type="tel"
+                    placeholder={
+                      newPin.type === 'driver'
+                        ? 'Numer telefonu kierowcy (np. +48 500 600 700)'
+                        : 'Telefon do sprzedającego / kontaktu (opcjonalnie)'
+                    }
+                    value={newPin.phone}
+                    onChange={(e) =>
+                      setNewPin({ ...newPin, phone: e.target.value })
+                    }
+                    className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-emerald-500"
+                  />
 
                   <input
                     type="text"
@@ -2701,19 +2884,128 @@ export default function App() {
                   </button>
                 </form>
 
-                {/* Lista zapisanych punktów */}
-                <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 space-y-2.5 max-h-[420px] overflow-y-auto">
+                {/* Lista zapisanych punktów z pełną edycją */}
+                <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 space-y-2.5 max-h-[460px] overflow-y-auto">
                   <div className="text-xs font-bold uppercase tracking-wider text-slate-400">
-                    Zapisane punkty ({pins.length})
+                    Zapisane punkty i kierowcy ({pins.length})
                   </div>
 
                   {pins.map((pin) => {
                     const isPickup = pin.type === 'pickup';
+                    const isEditing = editingPinId === pin.id;
                     const mapsUrl = getGoogleMapsPinUrl(pin);
+
+                    if (isEditing) {
+                      return (
+                        <div
+                          key={pin.id}
+                          className="p-3.5 rounded-xl border border-amber-500 bg-slate-950 space-y-2.5"
+                        >
+                          <div className="text-xs font-bold text-amber-400">
+                            Edycja punktu / kierowcy
+                          </div>
+
+                          <div className="grid grid-cols-2 gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setEditPinForm({
+                                  ...editPinForm,
+                                  type: 'pickup',
+                                })
+                              }
+                              className={`py-1.5 rounded-lg text-xs font-bold border ${
+                                editPinForm.type === 'pickup'
+                                  ? 'bg-amber-500/20 border-amber-500 text-amber-300'
+                                  : 'bg-slate-900 border-slate-800 text-slate-400'
+                              }`}
+                            >
+                              Odbiór towaru
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setEditPinForm({
+                                  ...editPinForm,
+                                  type: 'driver',
+                                })
+                              }
+                              className={`py-1.5 rounded-lg text-xs font-bold border ${
+                                editPinForm.type === 'driver'
+                                  ? 'bg-sky-500/20 border-sky-500 text-sky-300'
+                                  : 'bg-slate-900 border-slate-800 text-slate-400'
+                              }`}
+                            >
+                              Kierowca
+                            </button>
+                          </div>
+
+                          <input
+                            type="text"
+                            placeholder="Miasto / Adres / Kod pocztowy"
+                            value={editPinForm.city}
+                            onChange={(e) =>
+                              setEditPinForm({
+                                ...editPinForm,
+                                city: e.target.value,
+                              })
+                            }
+                            className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-white focus:outline-none focus:border-amber-500"
+                          />
+
+                          <input
+                            type="tel"
+                            placeholder="Numer telefonu"
+                            value={editPinForm.phone}
+                            onChange={(e) =>
+                              setEditPinForm({
+                                ...editPinForm,
+                                phone: e.target.value,
+                              })
+                            }
+                            className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-white focus:outline-none focus:border-emerald-500"
+                          />
+
+                          <input
+                            type="text"
+                            placeholder="Opis towaru / trasa kierowcy"
+                            value={editPinForm.description}
+                            onChange={(e) =>
+                              setEditPinForm({
+                                ...editPinForm,
+                                description: e.target.value,
+                              })
+                            }
+                            className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-white focus:outline-none focus:border-amber-500"
+                          />
+
+                          <div className="flex gap-2 pt-1">
+                            <button
+                              type="button"
+                              onClick={() => saveEditPin(pin.id)}
+                              className="flex-1 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs"
+                            >
+                              Zapisz zmiany
+                            </button>
+                            <button
+                              type="button"
+                              onClick={cancelEditPin}
+                              className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold text-xs"
+                            >
+                              Anuluj
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    }
+
                     return (
                       <div
                         key={pin.id}
-                        onClick={() => setSelectedPinId(pin.id)}
+                        onClick={() => {
+                          setSelectedPinId(pin.id);
+                          setGoogleOverview(false);
+                        }}
                         className={`p-3 rounded-xl border transition cursor-pointer ${
                           selectedPin?.id === pin.id
                             ? 'bg-slate-800/90 border-amber-500/60'
@@ -2722,7 +3014,7 @@ export default function App() {
                       >
                         <div className="flex items-start justify-between gap-2">
                           <div>
-                            <div className="flex items-center gap-1.5">
+                            <div className="flex items-center gap-1.5 flex-wrap">
                               <span
                                 className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
                                   isPickup
@@ -2742,13 +3034,33 @@ export default function App() {
                                 {pin.city}
                               </span>
                             </div>
+
+                            {pin.phone && (
+                              <div className="mt-1 flex items-center gap-1.5 text-xs text-emerald-400 font-semibold">
+                                <Icon name="phone" className="w-3.5 h-3.5" />
+                                <span>{pin.phone}</span>
+                              </div>
+                            )}
+
                             <p className="text-xs text-slate-300 mt-1">
                               {pin.description}
                             </p>
                           </div>
 
-                          <div className="flex items-center gap-1">
+                          <div className="flex items-center gap-1 shrink-0">
                             <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                startEditPin(pin);
+                              }}
+                              title="Edytuj adres, numer lub opis"
+                              className="p-1.5 rounded-lg bg-slate-800 text-slate-300 hover:text-amber-400"
+                            >
+                              <Icon name="edit" className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
                               onClick={(e) => {
                                 e.stopPropagation();
                                 togglePinDone(pin.id);
@@ -2763,6 +3075,7 @@ export default function App() {
                               <Icon name="check" className="w-3.5 h-3.5" />
                             </button>
                             <button
+                              type="button"
                               onClick={(e) => {
                                 e.stopPropagation();
                                 handleDeletePin(pin.id);
@@ -2775,8 +3088,18 @@ export default function App() {
                           </div>
                         </div>
 
-                        {/* Przyciski Google Maps dla punktu */}
+                        {/* Przyciski szybkiego kontaktu i Google Maps */}
                         <div className="mt-2.5 pt-2 border-t border-slate-800/80 flex flex-wrap gap-2">
+                          {pin.phone && (
+                            <a
+                              href={`tel:${pin.phone.replace(/\s+/g, '')}`}
+                              onClick={(e) => e.stopPropagation()}
+                              className="px-2.5 py-1 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 text-[11px] font-semibold flex items-center gap-1"
+                            >
+                              <Icon name="phone" className="w-3 h-3" />
+                              <span>Zadzwoń</span>
+                            </a>
+                          )}
                           <a
                             href={mapsUrl}
                             target="_blank"
@@ -2791,9 +3114,12 @@ export default function App() {
                             type="button"
                             onClick={(e) => {
                               e.stopPropagation();
+                              const phonePart = pin.phone
+                                ? ` | Tel: ${pin.phone}`
+                                : '';
                               copyTextToClipboard(
-                                `Audio Klasyki - ${pin.city}: ${pin.description} | Nawigacja: ${mapsUrl}`,
-                                'Skopiowano punkt i link Google Maps dla kierowcy!'
+                                `Audio Klasyki - ${pin.city}: ${pin.description}${phonePart} | Nawigacja: ${mapsUrl}`,
+                                'Skopiowano punkt, telefon i link Google Maps!'
                               );
                             }}
                             className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] font-semibold flex items-center gap-1"
